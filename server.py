@@ -123,7 +123,7 @@ async def update_avatar(ws, payload):
         mime=header[5:].split(';',1)[0].lower()
     else:
         mime=str(payload.get('content_type') or '').lower()
-    allowed={'image/jpeg':('jpg',lambda b:b.startswith(b'\\xff\\xd8\\xff')),'image/png':('png',lambda b:b.startswith(b'\\x89PNG\\r\\n\\x1a\\n')),'image/webp':('webp',lambda b:len(b)>12 and b[:4]==b'RIFF' and b[8:12]==b'WEBP')}
+    allowed={'image/jpeg':('jpg',lambda b:b[:3].hex()=='ffd8ff'),'image/png':('png',lambda b:b[:8].hex()=='89504e470d0a1a0a'),'image/webp':('webp',lambda b:len(b)>12 and b[:4]==b'RIFF' and b[8:12]==b'WEBP')}
     if mime not in allowed or len(image_data)>950000:
         return await send(ws,{'type':'update_avatar_result','success':False,'message':'Foto a dwe JPG, PNG oswa WEBP, epi li pa dwe twò gwo.'})
     try:
