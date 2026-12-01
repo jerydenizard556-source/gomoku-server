@@ -1,6 +1,7 @@
-import asyncio,json,secrets,string,time,os,hashlib,hmac,re
+import asyncio,json,secrets,string,time,os,hashlib,hmac,re,base64,uuid
 from urllib.parse import urlsplit, parse_qs
-import websockets, psycopg
+import websockets, psycopg, boto3
+from botocore.config import Config
 import tournament_extension as tournament
 from websockets.http11 import Headers, Response
 def get_rtc_ice_servers():
@@ -17,7 +18,7 @@ DATABASE_URL=os.environ.get('DATABASE_URL'); TOURNAMENT_PAYMENT_SECRET=os.enviro
 if DATABASE_URL:
     try:
         db=psycopg.connect(DATABASE_URL); db.autocommit=True
-        c=db.cursor(); c.execute('''CREATE TABLE IF NOT EXISTS players (id SERIAL PRIMARY KEY, username VARCHAR(50) UNIQUE NOT NULL, email VARCHAR(255) UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS points INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS wins INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS losses INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS draws INTEGER NOT NULL DEFAULT 0"); c.execute('''CREATE TABLE IF NOT EXISTS account_sessions (token_hash VARCHAR(64) PRIMARY KEY, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute('''CREATE TABLE IF NOT EXISTS player_match_results (match_key VARCHAR(100) NOT NULL, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, result VARCHAR(8) NOT NULL CHECK (result IN ('win','loss','draw')), points_earned INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(match_key,player_id))'''); c.execute('CREATE INDEX IF NOT EXISTS idx_player_match_results_created ON player_match_results(created_at)'); c.close(); print('PostgreSQL database connected.')
+        c=db.cursor(); c.execute('''CREATE TABLE IF NOT EXISTS players (id SERIAL PRIMARY KEY, username VARCHAR(50) UNIQUE NOT NULL, email VARCHAR(255) UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS points INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS wins INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS losses INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS draws INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS avatar_key TEXT"); c.execute('''CREATE TABLE IF NOT EXISTS account_sessions (token_hash VARCHAR(64) PRIMARY KEY, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute('''CREATE TABLE IF NOT EXISTS player_match_results (match_key VARCHAR(100) NOT NULL, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, result VARCHAR(8) NOT NULL CHECK (result IN ('win','loss','draw')), points_earned INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(match_key,player_id))'''); c.execute('CREATE INDEX IF NOT EXISTS idx_player_match_results_created ON player_match_results(created_at)'); c.close(); print('PostgreSQL database connected.')
     except Exception as e: print('Database connection error:',repr(e)); db=None
 
 # Additive tournament schema; existing tables and game features are preserved.
@@ -74,9 +75,79 @@ def valid_email(x): return bool(x) and len(x)<=255 and re.fullmatch(r'[^@\s]+@[^
 connected_accounts={}
 account_tokens={}
 def token_hash(t): return hashlib.sha256(str(t).encode()).hexdigest()
+
+AVATAR_BUCKET=os.environ.get('AVATAR_BUCKET','gomoku-avatars').strip()
+AVATAR_ENDPOINT=os.environ.get('AWS_ENDPOINT_URL_S3','').strip().rstrip('/')
+_avatar_s3=None
+avatar_cache={}
+def avatar_url_for(pid):
+    if not pid: return None
+    key=str(pid)
+    if key in avatar_cache: return avatar_cache[key]
+    if db is None or not AVATAR_ENDPOINT: return None
+    try:
+        with db.cursor() as c:
+            c.execute('SELECT avatar_key FROM players WHERE id=%s',(pid,))
+            row=c.fetchone()
+        avatar_key=row[0] if row else None
+        url=f"{AVATAR_ENDPOINT}/{AVATAR_BUCKET}/{avatar_key}" if avatar_key else None
+        avatar_cache[key]=url
+        return url
+    except Exception as ex:
+        print('Avatar lookup error:',repr(ex))
+        return None
+
+def avatar_storage():
+    global _avatar_s3
+    if _avatar_s3 is None:
+        _avatar_s3=boto3.client('s3',endpoint_url=AVATAR_ENDPOINT,region_name=os.environ.get('AWS_REGION','us-east-2'),aws_access_key_id=os.environ.get('AWS_ACCESS_KEY_ID'),aws_secret_access_key=os.environ.get('AWS_SECRET_ACCESS_KEY'),config=Config(s3={'addressing_style':'path'},signature_version='s3v4'))
+    return _avatar_s3
+
+async def update_avatar(ws, payload):
+    acct=connected_accounts.get(ws)
+    if not acct: return await send(ws,{'type':'update_avatar_result','success':False,'message':'Konekte sou kont ou anvan ou mete foto.'})
+    pid=int(acct['player_id'])
+    if payload.get('remove') is True:
+        try:
+            with db.cursor() as c: c.execute('UPDATE players SET avatar_key=NULL WHERE id=%s',(pid,))
+            avatar_cache[str(pid)]=None
+            acct['avatar_url']=None
+            await send(ws,{'type':'update_avatar_result','success':True,'avatar_url':None,'message':'Foto pwofil la retire.'})
+        except Exception as ex:
+            print('Avatar remove error:',repr(ex))
+            await send(ws,{'type':'update_avatar_result','success':False,'message':'Nou pa rive retire foto a.'})
+        return
+    image_data=str(payload.get('image') or '')
+    if ',' in image_data and image_data.lower().startswith('data:'):
+        header,image_data=image_data.split(',',1)
+        mime=header[5:].split(';',1)[0].lower()
+    else:
+        mime=str(payload.get('content_type') or '').lower()
+    allowed={'image/jpeg':('jpg',lambda b:b.startswith(b'\\xff\\xd8\\xff')),'image/png':('png',lambda b:b.startswith(b'\\x89PNG\\r\\n\\x1a\\n')),'image/webp':('webp',lambda b:len(b)>12 and b[:4]==b'RIFF' and b[8:12]==b'WEBP')}
+    if mime not in allowed or len(image_data)>950000:
+        return await send(ws,{'type':'update_avatar_result','success':False,'message':'Foto a dwe JPG, PNG oswa WEBP, epi li pa dwe twò gwo.'})
+    try:
+        raw=base64.b64decode(image_data,validate=True)
+        if not raw or len(raw)>700000 or not allowed[mime][1](raw):
+            raise ValueError('invalid image')
+        ext=allowed[mime][0]
+        key=f"avatars/{pid}/{uuid.uuid4().hex}.{ext}"
+        avatar_storage().put_object(Bucket=AVATAR_BUCKET,Key=key,Body=raw,ContentType=mime,CacheControl='public, max-age=31536000, immutable')
+        with db.cursor() as c: c.execute('UPDATE players SET avatar_key=%s WHERE id=%s',(key,pid))
+        url=f"{AVATAR_ENDPOINT}/{AVATAR_BUCKET}/{key}"
+        avatar_cache[str(pid)]=url
+        acct['avatar_url']=url
+        token=acct.get('account_token')
+        if token in account_tokens: account_tokens[token]['avatar_url']=url
+        await send(ws,{'type':'update_avatar_result','success':True,'avatar_url':url,'message':'Foto pwofil ou sove avèk siksè.'})
+    except Exception as ex:
+        print('Avatar upload error:',repr(ex))
+        await send(ws,{'type':'update_avatar_result','success':False,'message':'Upload foto a pa reyisi. Eseye ankò.'})
+
 def set_account(ws,pid,u,e,t):
-    connected_accounts[ws]={'player_id':pid,'username':u,'email':e,'account_token':t}
-    account_tokens[t]={'player_id':pid,'username':u,'email':e}
+    avatar_url=avatar_url_for(pid)
+    connected_accounts[ws]={'player_id':pid,'username':u,'email':e,'account_token':t,'avatar_url':avatar_url}
+    account_tokens[t]={'player_id':pid,'username':u,'email':e,'avatar_url':avatar_url}
     if db is not None:
         try:
             c=db.cursor(); c.execute('INSERT INTO account_sessions(token_hash,player_id) VALUES(%s,%s) ON CONFLICT(token_hash) DO UPDATE SET player_id=EXCLUDED.player_id,created_at=CURRENT_TIMESTAMP',(token_hash(t),pid)); c.close()
@@ -109,7 +180,7 @@ async def login(ws,l,p):
     try:
         c=db.cursor(); c.execute('SELECT id,username,email,password_hash,points,wins,losses,draws FROM players WHERE LOWER(username)=LOWER(%s) OR LOWER(email)=LOWER(%s) LIMIT 1',(l,l)); row=c.fetchone(); c.close()
         if not row or not verify_password(p,row[3]): return await send(ws,{'type':'login_result','success':False,'message':'Pseudo/email oswa password la pa kòrèk.'})
-        t=secrets.token_urlsafe(32); set_account(ws,row[0],row[1],row[2],t); await send(ws,{'type':'login_result','success':True,'message':'Login reyisi.','player_id':row[0],'username':row[1],'email':row[2],'account_token':t,'points':row[4] or 0,'wins':row[5] or 0,'losses':row[6] or 0,'draws':row[7] or 0,'level':1+int((row[4] or 0)//30)})
+        t=secrets.token_urlsafe(32); set_account(ws,row[0],row[1],row[2],t); await send(ws,{'type':'login_result','success':True,'message':'Login reyisi.','player_id':row[0],'username':row[1],'email':row[2],'account_token':t,'avatar_url':avatar_url_for(row[0]),'points':row[4] or 0,'wins':row[5] or 0,'losses':row[6] or 0,'draws':row[7] or 0,'level':1+int((row[4] or 0)//30)})
     except Exception as ex: print('Login error:',repr(ex)); await send(ws,{'type':'login_result','success':False,'message':'Erè pandan login.'})
 rooms={}; queue=[]
 def code():
@@ -123,7 +194,7 @@ def new_room():
 def session(): return secrets.token_urlsafe(32)
 def pstate(r,n):
     p=r['players'].get(n,{})
-    return {'connected':p.get('connected',False),'username':p.get('username',f'Joueur {n}'),'name':p.get('username',f'Joueur {n}'),'player_id':p.get('player_id')}
+    return {'connected':p.get('connected',False),'username':p.get('username',f'Joueur {n}'),'name':p.get('username',f'Joueur {n}'),'player_id':p.get('player_id'),'avatar_url':avatar_url_for(p.get('player_id'))}
 def find(r,ws):
     for n,p in r['players'].items():
         if p.get('socket') is ws:return n
@@ -586,7 +657,7 @@ async def restore_session(ws, token):
         return await send(ws,{'type':'restore_session_result','success':False,'message':'Session invalide.'})
     set_account(ws,info['player_id'],info['username'],info['email'],token)
     stats=get_stats(info['player_id'])
-    await send(ws,{'type':'restore_session_result','success':True,'player_id':info['player_id'],'username':info['username'],'email':info['email'],'account_token':token,**stats})
+    await send(ws,{'type':'restore_session_result','success':True,'player_id':info['player_id'],'username':info['username'],'email':info['email'],'account_token':token,'avatar_url':avatar_url_for(info['player_id']),**stats})
 
 async def logout_session(ws, token):
     acct=connected_accounts.get(ws)
@@ -612,7 +683,7 @@ async def online_players(ws):
         in_game=False
         for r in rooms.values():
             if any(p.get('player_id')==pid and not r.get('game_over') for p in r['players'].values()): in_game=True; break
-        players[pid]={'player_id':pid,'username':acct.get('username','Joueur'),'in_game':in_game}
+        players[pid]={'player_id':pid,'username':acct.get('username','Joueur'),'avatar_url':acct.get('avatar_url') or avatar_url_for(pid),'in_game':in_game}
     await send(ws,{'type':'online_players','players':list(players.values())})
 
 invitations={}
@@ -910,6 +981,7 @@ async def handler(ws):
                 if t=='ttt_create': await ttt_create(ws)
                 elif t=='ttt_join': await ttt_join(ws,d.get('room'))
                 elif t=='ttt_move': await ttt_move(ws,d.get('room'),d.get('index'))
+                elif t=='update_avatar':await update_avatar(ws,d)
                 elif t=='restore_session':await restore_session(ws,d.get('account_token'))
                 elif t=='logout_session':await logout_session(ws,d.get('account_token'))
                 elif t=='online_players':await online_players(ws)
