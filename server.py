@@ -1,4 +1,4 @@
-import asyncio,json,secrets,string,time,os,hashlib,hmac,re,base64,uuid
+import asyncio,json,secrets,string,time,os,hashlib,hmac,re,base64,uuid,math
 from urllib.parse import urlsplit, parse_qs
 import websockets, psycopg, boto3
 from botocore.config import Config
@@ -222,33 +222,70 @@ def get_stats(pid):
         stats_cache[cache_key]=result
         return result.copy()
     except Exception as e: print('Stats read error:',repr(e)); return {'points':0,'wins':0,'losses':0,'draws':0,'level':1}
+def elo_expected_score(player_rating, opponent_rating):
+    return 1.0 / (1.0 + 10.0 ** ((int(opponent_rating) - int(player_rating)) / 400.0))
+
+
+def calculate_elo_changes(player_a_rating, player_b_rating, winner):
+    """ELO K=32. New accounts start at 0; ratings can never fall below 0."""
+    expected_a = elo_expected_score(player_a_rating, player_b_rating)
+    actual_a = 0.5 if winner == 0 else (1.0 if winner == 1 else 0.0)
+    delta_a = int(round(32 * (actual_a - expected_a)))
+    delta_b = -delta_a
+    new_a = max(0, int(player_a_rating) + delta_a)
+    new_b = max(0, int(player_b_rating) + delta_b)
+    return new_a, new_b, new_a - int(player_a_rating), new_b - int(player_b_rating)
+
+
 async def record_result(r):
     if r.get('stats_recorded') or not r.get('game_over'): return
     r['stats_recorded']=True
     match_key=str(r.setdefault('result_id',secrets.token_urlsafe(24)))
-    for n,p in r.get('players',{}).items():
+    database=ensure_db_connection()
+    if database is None: return
+    participants=[]
+    for n in (1,2):
+        p=r.get('players',{}).get(n,{})
         pid=p.get('player_id')
-        if not pid or db is None: continue
-        try:
-            c=db.cursor()
-            if r.get('draw'):
-                result='draw'; earned=1
-            elif int(n)==int(r.get('winner',0)):
-                result='win'; earned=3
-            else:
-                result='loss'; earned=0
-            c.execute('INSERT INTO player_match_results(match_key,player_id,result,points_earned) VALUES(%s,%s,%s,%s) ON CONFLICT(match_key,player_id) DO NOTHING RETURNING player_id',(match_key,pid,result,earned))
-            inserted=c.fetchone()
-            if inserted:
-                if result=='draw':
-                    c.execute('UPDATE players SET points=points+1, draws=draws+1 WHERE id=%s',(pid,))
-                elif result=='win':
-                    c.execute('UPDATE players SET points=points+3, wins=wins+1 WHERE id=%s',(pid,))
+        participants.append({'number':n,'pid':int(pid) if pid else None})
+    known_ids=[p['pid'] for p in participants if p['pid'] is not None]
+    if len(set(known_ids)) != len(known_ids): return
+    try:
+        with database.transaction():
+            with database.cursor() as c:
+                c.execute('SELECT COUNT(*) FROM player_match_results WHERE match_key=%s',(match_key,))
+                if (c.fetchone() or [0])[0]:
+                    return
+                if known_ids:
+                    c.execute('SELECT id,points FROM players WHERE id = ANY(%s) ORDER BY id FOR UPDATE',(known_ids,))
+                    rating_rows={int(pid):int(points or 0) for pid,points in c.fetchall()}
                 else:
-                    c.execute('UPDATE players SET losses=losses+1 WHERE id=%s',(pid,))
-            c.close()
-            stats_cache.pop(str(pid),None)
-        except Exception as e: print('Stats update error:',repr(e))
+                    rating_rows={}
+                rating_a=rating_rows.get(participants[0]['pid'],0)
+                rating_b=rating_rows.get(participants[1]['pid'],0)
+                winner=int(r.get('winner') or 0) if not r.get('draw') else 0
+                new_a,new_b,delta_a,delta_b=calculate_elo_changes(rating_a,rating_b,winner)
+                changes={1:(new_a,delta_a),2:(new_b,delta_b)}
+                for player in participants:
+                    pid=player['pid']
+                    if pid is None or pid not in rating_rows: continue
+                    number=player['number']
+                    new_points,earned=changes[number]
+                    result='draw' if winner==0 else ('win' if number==winner else 'loss')
+                    c.execute(
+                        'INSERT INTO player_match_results(match_key,player_id,result,points_earned) VALUES(%s,%s,%s,%s)',
+                        (match_key,pid,result,earned)
+                    )
+                    if result=='draw':
+                        c.execute('UPDATE players SET points=%s, draws=draws+1 WHERE id=%s',(new_points,pid))
+                    elif result=='win':
+                        c.execute('UPDATE players SET points=%s, wins=wins+1 WHERE id=%s',(new_points,pid))
+                    else:
+                        c.execute('UPDATE players SET points=%s, losses=losses+1 WHERE id=%s',(new_points,pid))
+                    stats_cache.pop(str(pid),None)
+    except Exception as e:
+        print('Stats update error:',repr(e))
+        r['stats_recorded']=False
 
 async def send_leaderboard(ws, period='all'):
     database=ensure_db_connection()
