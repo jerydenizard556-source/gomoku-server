@@ -112,7 +112,7 @@ async def update_avatar(ws, payload):
             with db.cursor() as c: c.execute('UPDATE players SET avatar_key=NULL WHERE id=%s',(pid,))
             avatar_cache[str(pid)]=None
             acct['avatar_url']=None
-            await send(ws,{'type':'update_avatar_result','success':True,'avatar_url':None,'message':'Foto pwofil la retire.'})
+            await send(ws,{'type':'update_avatar_result','success':True,'avatar_url':None,'remove':True,'message':'Foto pwofil la retire.'})
         except Exception as ex:
             print('Avatar remove error:',repr(ex))
             await send(ws,{'type':'update_avatar_result','success':False,'message':'Nou pa rive retire foto a.'})
