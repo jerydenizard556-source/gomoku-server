@@ -32,6 +32,7 @@ def init_schema():
           PRIMARY KEY(championship_id, player_id)
         );
         CREATE INDEX IF NOT EXISTS idx_championship_entries ON gomoku_championship_entries(championship_id);
+        ALTER TABLE gomoku_championships ADD COLUMN IF NOT EXISTS started_at BIGINT;
         """)
 
 def _view(conn, cid, viewer_id=None):
