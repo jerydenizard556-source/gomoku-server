@@ -224,3 +224,59 @@ def record_championship_result(championship_id,match_id,winner_id=None,is_draw=F
             raise ChampionshipError("Gayan an pa yon jwè nan match sa a.")
         conn.execute("UPDATE gomoku_championship_matches SET status='finished',winner_id=%s,is_draw=FALSE WHERE match_id=%s",(str(winner_id),str(match_id)))
         return {"ok":True,"status":"finished"}
+
+
+def _ensure_chat_schema(conn):
+    conn.execute("""
+      CREATE TABLE IF NOT EXISTS gomoku_championship_messages (
+        message_id BIGSERIAL PRIMARY KEY,
+        championship_id TEXT NOT NULL REFERENCES gomoku_championships(championship_id) ON DELETE CASCADE,
+        player_id TEXT NOT NULL,
+        username TEXT NOT NULL,
+        message TEXT NOT NULL CHECK (char_length(message) BETWEEN 1 AND 500),
+        created_at BIGINT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_championship_messages
+        ON gomoku_championship_messages(championship_id, created_at, message_id);
+    """)
+
+def championship_member_ids(championship_id):
+    cid=str(championship_id or "")
+    with _db() as conn:
+        row=conn.execute("SELECT organizer_id FROM gomoku_championships WHERE championship_id=%s",(cid,)).fetchone()
+        if not row: raise ChampionshipError("Championship sa a pa egziste.")
+        ids={str(row["organizer_id"])}
+        entries=conn.execute("SELECT player_id FROM gomoku_championship_entries WHERE championship_id=%s",(cid,)).fetchall()
+        ids.update(str(x["player_id"]) for x in entries)
+        return ids
+
+def list_championship_messages(championship_id, player_id):
+    cid=str(championship_id or "")
+    with _db() as conn:
+        row=conn.execute("SELECT organizer_id FROM gomoku_championships WHERE championship_id=%s",(cid,)).fetchone()
+        if not row: raise ChampionshipError("Championship sa a pa egziste.")
+        member=conn.execute("SELECT 1 FROM gomoku_championship_entries WHERE championship_id=%s AND player_id=%s",(cid,str(player_id))).fetchone()
+        if str(row["organizer_id"])!=str(player_id) and not member:
+            raise ChampionshipError("Mesaj yo rezève pou òganizatè ak jwè ki enskri yo.")
+        _ensure_chat_schema(conn)
+        rows=conn.execute("""SELECT message_id,player_id,username,message,created_at
+          FROM gomoku_championship_messages WHERE championship_id=%s
+          ORDER BY created_at DESC,message_id DESC LIMIT 100""",(cid,)).fetchall()
+        return [dict(x) for x in reversed(rows)]
+
+def championship_chat(championship_id, player_id, username, message):
+    cid=str(championship_id or "")
+    body=str(message or "").strip()
+    if not body: raise ChampionshipError("Ekri yon mesaj anvan ou voye li.")
+    if len(body)>500: raise ChampionshipError("Mesaj la pa dwe depase 500 karaktè.")
+    with _db() as conn:
+        row=conn.execute("SELECT organizer_id FROM gomoku_championships WHERE championship_id=%s",(cid,)).fetchone()
+        if not row: raise ChampionshipError("Championship sa a pa egziste.")
+        member=conn.execute("SELECT 1 FROM gomoku_championship_entries WHERE championship_id=%s AND player_id=%s",(cid,str(player_id))).fetchone()
+        if str(row["organizer_id"])!=str(player_id) and not member:
+            raise ChampionshipError("Se òganizatè ak jwè ki enskri yo sèlman ki ka voye mesaj.")
+        _ensure_chat_schema(conn)
+        conn.execute("""INSERT INTO gomoku_championship_messages
+          (championship_id,player_id,username,message,created_at) VALUES(%s,%s,%s,%s,%s)""",
+          (cid,str(player_id),str(username or "Jwè")[:80],body,int(time.time())))
+    return {"ok":True,"messages":list_championship_messages(cid,player_id)}
