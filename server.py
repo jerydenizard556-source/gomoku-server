@@ -3,6 +3,7 @@ from urllib.parse import urlsplit, parse_qs
 import websockets, psycopg, boto3
 from botocore.config import Config
 import tournament_extension as tournament
+import championship_extension as championship
 from websockets.http11 import Headers, Response
 def get_rtc_ice_servers():
     servers=[{'urls':'stun:stun.l.google.com:19302'},{'urls':'stun:stun1.l.google.com:19302'}]
@@ -25,7 +26,8 @@ if DATABASE_URL:
 try:
     tournament.init_tournament_schema()
     tournament.init_bracket_schema()
-    print('Tournament extension schema ready.')
+    championship.init_schema()
+    print('Tournament and championship schemas ready.')
 except Exception as tournament_db_error:
     print('Tournament schema initialization error:',repr(tournament_db_error))
 
@@ -853,6 +855,27 @@ async def handler(ws):
             except: await send(ws,{'type':'error','message':'JSON invalid.'});continue
             try:
                 t=d.get('type')
+                # Championship events are isolated from the existing tournament system.
+                if t=='championship_list':
+                    try: await send(ws,{'type':'championship_list_result','championships':await asyncio.to_thread(championship.list_championships)})
+                    except Exception as ex: await send(ws,{'type':'championship_error','message':str(ex)})
+                    continue
+                elif t=='championship_create':
+                    acct=connected_accounts.get(ws)
+                    try:
+                        if not acct: raise championship.ChampionshipError('Konekte sou kont ou pou kreye championnat.')
+                        result=await asyncio.to_thread(championship.create_championship,str(acct['player_id']),str(d.get('title') or ''),d.get('max_players'))
+                        await send(ws,{'type':'championship_create_result',**result})
+                    except Exception as ex: await send(ws,{'type':'championship_create_result','ok':False,'message':str(ex)})
+                    continue
+                elif t=='championship_join':
+                    acct=connected_accounts.get(ws)
+                    try:
+                        if not acct: raise championship.ChampionshipError('Konekte sou kont ou pou enskri.')
+                        result=await asyncio.to_thread(championship.join_championship,str(d.get('championship_id') or ''),str(acct['player_id']))
+                        await send(ws,{'type':'championship_join_result',**result})
+                    except Exception as ex: await send(ws,{'type':'championship_join_result','ok':False,'message':str(ex)})
+                    continue
                 # Tournament events are additive and isolated from existing game messages.
                 if t=='tournament_list':
                     try: await send(ws,{'type':'tournament_list_result','tournaments':await asyncio.to_thread(tournament.list_tournaments)})
