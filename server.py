@@ -623,7 +623,7 @@ async def ttt_media_join(ws, code_value, media):
     room=ttt_rooms.get(str(code_value or '').strip().upper())
     if not room or ws not in room.get('sockets',{}).values(): return
     peers=[{'peer_id':str(id(peer))} for peer in room['sockets'].values() if peer is not ws]
-    await send(ws,{'type':media+'_peer_list','room':room['code'],'peers':peers})
+    await send(ws,{'type':media+'_peer_list','room':room['code'],'self_id':str(id(ws)),'peers':peers})
     for peer in list(room['sockets'].values()):
         if peer is not ws: await send(peer,{'type':media+'_peer_join','room':room['code'],'peer_id':str(id(ws))})
 
