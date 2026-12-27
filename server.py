@@ -555,15 +555,19 @@ async def camera_join(ws, c):
     peers=[]
     for player in r['players'].values():
         other=player.get('socket')
-        if other is not None and other is not ws: peers.append({'peer_id':str(id(other)),'make_offer':id(ws)<id(other)})
-    for other in list(r['spectators']):
-        if other is not ws: peers.append({'peer_id':str(id(other)),'make_offer':id(ws)<id(other)})
+        if other is not None and other is not ws:
+            peers.append({'peer_id':str(id(other)),'make_offer':True if is_spec else id(ws)<id(other)})
+    if not is_spec:
+        for other in list(r['spectators']):
+            if other is not ws: peers.append({'peer_id':str(id(other)),'make_offer':True})
     await send(ws,{'type':'camera_peer_list','room':c,'peers':peers,'ice_servers':get_rtc_ice_servers()})
-    for player in r['players'].values():
-        other=player.get('socket')
-        if other is not None and other is not ws: await send(other,{'type':'camera_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':id(other)<id(ws),'ice_servers':get_rtc_ice_servers()})
-    for other in list(r['spectators']):
-        if other is not ws: await send(other,{'type':'camera_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':id(other)<id(ws),'ice_servers':get_rtc_ice_servers()})
+    if not is_spec:
+        for player in r['players'].values():
+            other=player.get('socket')
+            if other is not None and other is not ws:
+                await send(other,{'type':'camera_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':id(other)<id(ws),'ice_servers':get_rtc_ice_servers()})
+        for other in list(r['spectators']):
+            if other is not ws: await send(other,{'type':'camera_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':False,'ice_servers':get_rtc_ice_servers()})
 
 async def camera_leave(ws, c):
     c=str(c or '').upper().strip()
@@ -583,6 +587,12 @@ async def camera_signal(ws, c, to, signal_type, payload):
     r=rooms[c]; n=find(r,ws); is_spec=ws in r['spectators']
     if n is None and not is_spec: return
     if str(signal_type or '') not in ('description','ice','ready'): return
+    if is_spec:
+        if signal_type == 'ready': return
+        if signal_type == 'description':
+            offer=payload if isinstance(payload,dict) else {}
+            sdp=str(offer.get('sdp') or '')
+            if offer.get('type')!='offer' or 'a=recvonly' not in sdp or 'a=sendonly' in sdp or 'a=sendrecv' in sdp: return
     try: target_id=int(to)
     except (TypeError,ValueError): return
     targets=[]
@@ -603,21 +613,19 @@ async def voice_join(ws, c):
     if n is None and not is_spec: return
     peers=[]
     muted_map=r.setdefault('voice_muted',{})
-    for pn, player in r['players'].items():
+    for player in r['players'].values():
         other=player.get('socket')
         if other is not None and other is not ws:
-            peers.append({'peer_id':str(id(other)),'make_offer':id(ws)<id(other),'muted':muted_map.get(str(id(other)),True)})
-    for other in list(r['spectators']):
-        if other is not ws:
-            peers.append({'peer_id':str(id(other)),'make_offer':id(ws)<id(other),'muted':muted_map.get(str(id(other)),True)})
+            peers.append({'peer_id':str(id(other)),'make_offer':True if is_spec else id(ws)<id(other),'muted':muted_map.get(str(id(other)),True)})
+    if not is_spec:
+        for other in list(r['spectators']):
+            if other is not ws:
+                peers.append({'peer_id':str(id(other)),'make_offer':True,'muted':True})
     await send(ws,{'type':'voice_peer_list','room':c,'peers':peers,'ice_servers':get_rtc_ice_servers()})
-    for peer in list(r['players'].values()):
-        other=peer.get('socket')
-        if other is not None and other is not ws:
-            await send(other,{'type':'voice_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':id(other)<id(ws),'muted':muted_map.get(str(id(ws)),True),'ice_servers':get_rtc_ice_servers()})
-    for other in list(r['spectators']):
-        if other is not ws:
-            await send(other,{'type':'voice_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':id(other)<id(ws),'muted':muted_map.get(str(id(ws)),True)})
+    if not is_spec:
+        for other in list(r['spectators']):
+            if other is not ws:
+                await send(other,{'type':'voice_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':False,'muted':muted_map.get(str(id(ws)),True),'ice_servers':get_rtc_ice_servers()})
 
 async def voice_mute(ws, c, muted):
     c=str(c or '').upper().strip()
@@ -655,6 +663,12 @@ async def voice_signal(ws, c, to, signal_type, payload):
 
     signal_type=str(signal_type or '')
     if signal_type not in ('description','ice','ready'): return
+    if is_spec:
+        if signal_type == 'ready': return
+        if signal_type == 'description':
+            offer=payload if isinstance(payload,dict) else {}
+            sdp=str(offer.get('sdp') or '')
+            if offer.get('type')!='offer' or 'a=recvonly' not in sdp or 'a=sendonly' in sdp or 'a=sendrecv' in sdp: return
     try: target_id=int(to)
     except (TypeError,ValueError): return
     targets=[]
