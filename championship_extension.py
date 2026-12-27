@@ -89,3 +89,137 @@ def join_championship(championship_id, player_id):
                              (idx // 4 + 1, str(championship_id), entry["player_id"]))
             conn.execute("UPDATE gomoku_championships SET status='groups_ready' WHERE championship_id=%s", (str(championship_id),))
         return {"ok": True, "championship": _view(conn, str(championship_id), player_id), "message": "Enskripsyon ou anrejistre."}
+
+
+def _ensure_match_schema(conn):
+    conn.execute("""
+      CREATE TABLE IF NOT EXISTS gomoku_championship_matches (
+        match_id TEXT PRIMARY KEY,
+        championship_id TEXT NOT NULL REFERENCES gomoku_championships(championship_id) ON DELETE CASCADE,
+        group_no INTEGER NOT NULL,
+        match_no INTEGER NOT NULL,
+        player1_id TEXT NOT NULL,
+        player2_id TEXT NOT NULL,
+        winner_id TEXT,
+        is_draw BOOLEAN NOT NULL DEFAULT FALSE,
+        status TEXT NOT NULL DEFAULT 'waiting',
+        room_code TEXT,
+        created_at BIGINT NOT NULL,
+        UNIQUE(championship_id, group_no, match_no)
+      );
+      CREATE INDEX IF NOT EXISTS idx_championship_matches
+        ON gomoku_championship_matches(championship_id, group_no, match_no);
+    """)
+
+def _standings(conn, cid):
+    rows = conn.execute("""
+      SELECT e.player_id, COALESCE(p.username, 'Jwè ' || e.player_id) AS username,
+             e.group_no,
+             COUNT(m.match_id) FILTER (WHERE m.status='finished') AS played,
+             COUNT(m.match_id) FILTER (WHERE m.status='finished' AND m.winner_id=e.player_id) AS wins,
+             COUNT(m.match_id) FILTER (WHERE m.status='finished' AND m.is_draw) AS draws,
+             COUNT(m.match_id) FILTER (WHERE m.status='finished' AND m.winner_id IS NOT NULL AND m.winner_id<>e.player_id) AS losses
+      FROM gomoku_championship_entries e
+      LEFT JOIN players p ON p.id::text=e.player_id
+      LEFT JOIN gomoku_championship_matches m ON m.championship_id=e.championship_id
+        AND (m.player1_id=e.player_id OR m.player2_id=e.player_id)
+      WHERE e.championship_id=%s
+      GROUP BY e.player_id,p.username,e.group_no
+      ORDER BY e.group_no, (COUNT(m.match_id) FILTER (WHERE m.status='finished' AND m.winner_id=e.player_id)*3
+        + COUNT(m.match_id) FILTER (WHERE m.status='finished' AND m.is_draw)) DESC,
+        COUNT(m.match_id) FILTER (WHERE m.status='finished' AND m.winner_id=e.player_id) DESC,
+        p.username
+    """, (cid,)).fetchall()
+    result=[]
+    for x in rows:
+        d=dict(x); d["points"]=int(d["wins"] or 0)*3+int(d["draws"] or 0)
+        result.append(d)
+    return result
+
+def _detail(conn, cid, viewer_id=None):
+    data=_view(conn,cid,viewer_id)
+    _ensure_match_schema(conn)
+    matches=conn.execute("""
+      SELECT m.*, COALESCE(p1.username,'Jwè '||m.player1_id) AS player1_name,
+             COALESCE(p2.username,'Jwè '||m.player2_id) AS player2_name
+      FROM gomoku_championship_matches m
+      LEFT JOIN players p1 ON p1.id::text=m.player1_id
+      LEFT JOIN players p2 ON p2.id::text=m.player2_id
+      WHERE m.championship_id=%s ORDER BY m.group_no,m.match_no
+    """,(cid,)).fetchall()
+    data["matches"]=[dict(x) for x in matches]
+    data["standings"]=_standings(conn,cid) if data["matches"] else []
+    return data
+
+def get_championship(championship_id, viewer_id=None):
+    with _db() as conn:
+        return _detail(conn,str(championship_id),viewer_id)
+
+def launch_championship(championship_id, organizer_id):
+    cid=str(championship_id or "")
+    with _db() as conn:
+        row=conn.execute("SELECT * FROM gomoku_championships WHERE championship_id=%s FOR UPDATE",(cid,)).fetchone()
+        if not row: raise ChampionshipError("Championnat sa a pa egziste.")
+        if str(row["organizer_id"])!=str(organizer_id):
+            raise ChampionshipError("Se òganizatè a sèlman ki ka lanse championnat sa a.")
+        if row["status"]!="groups_ready":
+            raise ChampionshipError("Ou ka lanse championnat la sèlman lè tout plas yo ranpli epi gwoup yo pare.")
+        entries=conn.execute("""
+          SELECT player_id,group_no FROM gomoku_championship_entries
+          WHERE championship_id=%s ORDER BY group_no,joined_at,player_id
+        """,(cid,)).fetchall()
+        if len(entries)!=int(row["max_players"]) or any(x["group_no"] is None for x in entries):
+            raise ChampionshipError("Tout plas yo dwe ranpli, ak gwoup 4 jwè yo pare, anvan lansman.")
+        _ensure_match_schema(conn)
+        existing=conn.execute("SELECT COUNT(*) AS n FROM gomoku_championship_matches WHERE championship_id=%s",(cid,)).fetchone()["n"]
+        if existing:
+            raise ChampionshipError("Match championnat sa a deja prepare.")
+        by_group={}
+        for entry in entries: by_group.setdefault(int(entry["group_no"]),[]).append(str(entry["player_id"]))
+        total=0
+        for group_no,ids in sorted(by_group.items()):
+            if len(ids)!=4: raise ChampionshipError("Chak gwoup dwe gen egzakteman 4 jwè.")
+            pairs=[(ids[0],ids[1]),(ids[0],ids[2]),(ids[0],ids[3]),(ids[1],ids[2]),(ids[1],ids[3]),(ids[2],ids[3])]
+            for match_no,(p1,p2) in enumerate(pairs,1):
+                mid="cm_"+secrets.token_urlsafe(10).replace("-","_")
+                conn.execute("""INSERT INTO gomoku_championship_matches
+                  (match_id,championship_id,group_no,match_no,player1_id,player2_id,created_at)
+                  VALUES(%s,%s,%s,%s,%s,%s,%s)""",(mid,cid,group_no,match_no,p1,p2,int(time.time())))
+                total+=1
+        conn.execute("UPDATE gomoku_championships SET status='group_stage',started_at=%s WHERE championship_id=%s",(int(time.time()),cid))
+        return {"ok":True,"message":"Championat lanse! Orè match gwoup yo pare.","matches_created":total,
+                "championship":_detail(conn,cid,organizer_id)}
+
+def get_championship_match(championship_id, match_id):
+    with _db() as conn:
+        row=conn.execute("""SELECT m.*,c.status AS championship_status
+          FROM gomoku_championship_matches m JOIN gomoku_championships c USING(championship_id)
+          WHERE m.championship_id=%s AND m.match_id=%s""",(str(championship_id),str(match_id))).fetchone()
+        if not row: raise ChampionshipError("Match championnat sa a pa egziste.")
+        return dict(row)
+
+def attach_championship_match(championship_id,match_id,room_code,player_id):
+    with _db() as conn:
+        m=conn.execute("""SELECT * FROM gomoku_championship_matches
+          WHERE championship_id=%s AND match_id=%s FOR UPDATE""",(str(championship_id),str(match_id))).fetchone()
+        if not m: raise ChampionshipError("Match championnat sa a pa egziste.")
+        if str(player_id) not in {str(m["player1_id"]),str(m["player2_id"])}:
+            raise ChampionshipError("Ou pa enskri nan match sa a.")
+        if m["status"]=="finished": raise ChampionshipError("Match sa a deja fini.")
+        if m["room_code"] and m["room_code"]!=room_code:
+            raise ChampionshipError("Match sa a deja gen yon chanm aktif.")
+        conn.execute("UPDATE gomoku_championship_matches SET room_code=%s,status='playing' WHERE match_id=%s",(room_code,str(match_id)))
+        return {"ok":True}
+
+def record_championship_result(championship_id,match_id,winner_id=None,is_draw=False):
+    with _db() as conn:
+        m=conn.execute("""SELECT * FROM gomoku_championship_matches
+          WHERE championship_id=%s AND match_id=%s FOR UPDATE""",(str(championship_id),str(match_id))).fetchone()
+        if not m: raise ChampionshipError("Match championnat sa a pa egziste.")
+        if is_draw:
+            conn.execute("UPDATE gomoku_championship_matches SET status='waiting',room_code=NULL,winner_id=NULL,is_draw=FALSE WHERE match_id=%s",(str(match_id),))
+            return {"ok":True,"status":"waiting","message":"Match nil; li disponib pou rejwe."}
+        if str(winner_id) not in {str(m["player1_id"]),str(m["player2_id"])}:
+            raise ChampionshipError("Gayan an pa yon jwè nan match sa a.")
+        conn.execute("UPDATE gomoku_championship_matches SET status='finished',winner_id=%s,is_draw=FALSE WHERE match_id=%s",(str(winner_id),str(match_id)))
+        return {"ok":True,"status":"finished"}
