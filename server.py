@@ -870,16 +870,18 @@ async def invite_player(ws, target_id, duration, size, series_limit=10, game_typ
 async def invite_response(ws, invitation_id, accepted):
     inv=invitations.pop(str(invitation_id or ''),None)
     if not inv or inv.get('to_ws') is not ws:
-        return await send(ws,{'type':'invite_result','success':False,'message':'Invitation expirée ou invalide.'})
+        return await send(ws,{'type':'mopyon_invite_result' if inv and inv.get('game_type')=='mopyon' else 'invite_result','success':False,'message':'Invitation expirée ou invalide.'})
     if time.monotonic()-inv.get('created',0)>INVITATION_TTL_SECONDS:
-        await send(inv.get('from_ws'),{'type':'invite_result','success':False,'message':'Envitasyon an ekspire.'})
-        return await send(ws,{'type':'invite_result','success':False,'message':'Envitasyon an ekspire.'})
+        event_type='mopyon_invite_result' if inv.get('game_type')=='mopyon' else 'invite_result'
+        await send(inv.get('from_ws'),{'type':event_type,'success':False,'message':'Envitasyon an ekspire.'})
+        return await send(ws,{'type':event_type,'success':False,'message':'Envitasyon an ekspire.'})
     inviter=inv['from_ws']; invitee=ws
     if not accepted:
-        await send(inviter,{'type':'invite_result','success':True,'message':username(ws,'Adversaire')+' a refusé le match.'})
-        return await send(ws,{'type':'invite_result','success':True,'message':'Invitation refusée.'})
+        event_type='mopyon_invite_result' if inv.get('game_type')=='mopyon' else 'invite_result'
+        await send(inviter,{'type':event_type,'success':True,'message':username(ws,'Adversaire')+' a refusé le match.'})
+        return await send(ws,{'type':event_type,'success':True,'message':'Invitation refusée.'})
     if inviter not in connected_accounts or invitee not in connected_accounts:
-        return await send(ws,{'type':'invite_result','success':False,'message':'Un joueur s’est déconnecté.'})
+        return await send(ws,{'type':'mopyon_invite_result' if inv.get('game_type')=='mopyon' else 'invite_result','success':False,'message':'Un joueur s’est déconnecté.'})
     # Aksepte yon envitasyon pandan yon lòt match ap fini ansyen match la kòm abandon.
     for participant in (inviter, invitee):
         previous_room=active_room_for(participant)
