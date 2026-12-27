@@ -402,6 +402,16 @@ async def reconnect(ws,c,n,t):
         except Exception: pass
     r['players'][n]['socket']=ws;r['players'][n]['connected']=True;r['players'][n].pop('disconnected_at',None);r['players'][n].pop('disconnect_marker',None)
     await send(ws,{'type':'reconnected','room':c,'player':n,'session_token':t,'username':r['players'][n]['username']});await broadcast(r)
+async def sync_championship_result(r):
+    mid=r.get('championship_match_id'); cid=r.get('championship_id')
+    if not mid or not cid or not r.get('game_over') or r.get('_championship_result_recorded'): return
+    winner_no=r.get('winner')
+    winner_id=r.get('players',{}).get(winner_no,{}).get('player_id') if winner_no else None
+    try:
+        await asyncio.to_thread(championship.record_championship_result,str(cid),str(mid),str(winner_id) if winner_id else None,bool(r.get('draw')))
+        r['_championship_result_recorded']=True
+    except Exception as ex: print('Championship result update error:',repr(ex))
+
 async def sync_tournament_result(r):
     mid=r.get('tournament_match_id'); tid=r.get('tournament_id')
     if not mid or not tid or not r.get('game_over') or r.get('_tournament_result_recorded'): return
@@ -437,6 +447,8 @@ async def move(ws,c,rr,cc):
     if r['game_over']:
         await record_result(r)
         await sync_tournament_result(r)
+    await sync_championship_result(r)
+        await sync_championship_result(r)
     await broadcast(r)
 async def rematch_req(ws,c):
     c=str(c or '').upper().strip();
@@ -666,6 +678,7 @@ async def disconnect(ws):
                     r['black_score']+=int(other==1); r['red_score']+=int(other==2)
                     await record_result(r)
                     await sync_tournament_result(r)
+                    await sync_championship_result(r)
                     await broadcast(r)
             else:
                 asyncio.create_task(abandon_if_disconnected(room_code,n,marker))
@@ -879,6 +892,52 @@ async def handler(ws):
                         result=await asyncio.to_thread(championship.join_championship,str(d.get('championship_id') or ''),str(acct['player_id']))
                         await send(ws,{'type':'championship_join_result',**result})
                     except Exception as ex: await send(ws,{'type':'championship_join_result','ok':False,'message':str(ex)})
+                    continue
+                elif t=='championship_detail':
+                    acct=connected_accounts.get(ws)
+                    try:
+                        viewer_id=str(acct['player_id']) if acct else None
+                        item=await asyncio.to_thread(championship.get_championship,str(d.get('championship_id') or ''),viewer_id)
+                        await send(ws,{'type':'championship_detail_result','championship':item})
+                    except Exception as ex: await send(ws,{'type':'championship_error','message':str(ex)})
+                    continue
+                elif t=='championship_launch':
+                    acct=connected_accounts.get(ws)
+                    try:
+                        if not acct: raise championship.ChampionshipError('Konekte pou lanse championnat la.')
+                        result=await asyncio.to_thread(championship.launch_championship,str(d.get('championship_id') or ''),str(acct['player_id']))
+                        await send(ws,{'type':'championship_launch_result',**result})
+                    except Exception as ex: await send(ws,{'type':'championship_launch_result','ok':False,'message':str(ex)})
+                    continue
+                elif t=='championship_match_start':
+                    acct=connected_accounts.get(ws)
+                    try:
+                        if not acct: raise championship.ChampionshipError('Konekte pou jwe match la.')
+                        cid=str(d.get('championship_id') or ''); mid=str(d.get('match_id') or '')
+                        match=await asyncio.to_thread(championship.get_championship_match,cid,mid)
+                        if str(acct['player_id']) not in {str(match['player1_id']),str(match['player2_id'])}:
+                            raise championship.ChampionshipError('Ou pa nan match sa a.')
+                        room_code=match.get('room_code')
+                        if not room_code:
+                            room_code=code()
+                            room=room_base(15,300)
+                            room['championship_id']=cid; room['championship_match_id']=mid
+                            room['championship_player_ids']={1:int(match['player1_id']),2:int(match['player2_id'])}
+                            rooms[room_code]=room
+                        else:
+                            room=rooms.get(room_code)
+                            if room is None:
+                                room=room_base(15,300)
+                                room['championship_id']=cid; room['championship_match_id']=mid
+                                room['championship_player_ids']={1:int(match['player1_id']),2:int(match['player2_id'])}
+                                rooms[room_code]=room
+                        player_no=1 if str(acct['player_id'])==str(match['player1_id']) else 2
+                        tok=session()
+                        room['players'][player_no]={'socket':ws,'connected':True,'session_token':tok,'username':acct['username'],'player_id':acct['player_id']}
+                        await asyncio.to_thread(championship.attach_championship_match,cid,mid,room_code,str(acct['player_id']))
+                        await send(ws,{'type':'championship_match_start_result','ok':True,'room':room_code,'player':player_no,'session_token':tok,'board_size':15,'duration_seconds':300})
+                        await broadcast(room)
+                    except Exception as ex: await send(ws,{'type':'championship_match_start_result','ok':False,'message':str(ex)})
                     continue
                 # Tournament events are additive and isolated from existing game messages.
                 if t=='tournament_list':
