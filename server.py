@@ -631,7 +631,8 @@ async def voice_mute(ws, c, muted):
     c=str(c or '').upper().strip()
     if c not in rooms: return
     r=rooms[c]
-    if find(r,ws) is None and ws not in r['spectators']: return
+    if ws in r['spectators']: return
+    if find(r,ws) is None: return
     peer_id=str(id(ws)); state=bool(muted)
     r.setdefault('voice_muted',{})[peer_id]=state
     message={'type':'voice_mute_state','room':c,'peer_id':peer_id,'muted':state}
