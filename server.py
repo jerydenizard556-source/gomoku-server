@@ -692,6 +692,7 @@ async def timer_loop():
             if r.get('game_over'):
                 await record_result(r)
                 await sync_tournament_result(r)
+                await sync_championship_result(r)
                 await broadcast(r)
             elif b!=r['black_time'] or red!=r['red_time']:
                 # Timer ticks need only send two numbers, not the full board/chat/stats payload.
@@ -799,6 +800,7 @@ async def leave_match(ws, c):
             r['black_score']+=int(other==1); r['red_score']+=int(other==2)
             await record_result(r)
             await sync_tournament_result(r)
+            await sync_championship_result(r)
         await broadcast(r)
     await send(ws,{'type':'leave_match_result','success':True,'room':c})
 
