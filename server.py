@@ -445,10 +445,11 @@ async def find_match(ws, duration_minutes=10, size=BOARD_SIZE, series_limit=10, 
         c=code();r=room_base(prefs['size'],prefs['duration'],prefs['series_limit'],prefs['game_type']);rooms[c]=r
         n1=username(a,'Joueur 1');n2=username(ws,'Joueur 2');t1=session();t2=session();r['players']={1:{'socket':a,'connected':True,'session_token':t1,'username':n1,'player_id':connected_accounts.get(a,{}).get('player_id')},2:{'socket':ws,'connected':True,'session_token':t2,'username':n2,'player_id':connected_accounts.get(ws,{}).get('player_id')}}
         message='🎮 Adversaire trouvé ! Série de '+str(series_limit)+' matchs. Le match va commencer.'
-        await send(a,{'type':'match_found','room':c,'player':1,'session_token':t1,'username':n1,'message':message});await send(ws,{'type':'match_found','room':c,'player':2,'session_token':t2,'username':n2,'message':message});await broadcast(r)
+        event_type='mopyon_match_found' if prefs['game_type']=='mopyon' else 'match_found'
+        await send(a,{'type':event_type,'room':c,'player':1,'session_token':t1,'username':n1,'message':message,'game_type':prefs['game_type']});await send(ws,{'type':event_type,'room':c,'player':2,'session_token':t2,'username':n2,'message':message,'game_type':prefs['game_type']});await broadcast(r)
     else:
         queue.append(ws);queued_match_settings[ws]=prefs
-        await send(ws,{'type':'searching','message':'Ap chèche yon advèsè ki gen menm paramèt match yo...'})
+        await send(ws,{'type':'mopyon_searching' if game_type=='mopyon' else 'searching','message':'Ap chèche yon advèsè ki gen menm paramèt match yo...','game_type':game_type})
 async def cancel(ws):
     queue[:]=[x for x in queue if x is not ws]
     queued_match_settings.pop(ws,None)
@@ -457,7 +458,7 @@ async def watch(ws,c):
     if active_room_for(ws): return await send(ws,{'type':'watch_error','success':False,'message':'Ou deja ap jwe yon match.'})
     c=str(c or '').upper().strip()
     if c not in rooms:return await send(ws,{'type':'watch_error','success':False,'message':'Match sa pa egziste.'})
-    remove_spec(ws);r=rooms[c];r['spectators'].add(ws);await send(ws,{'type':'watching','room':c,'spectator':True});await broadcast(r)
+    remove_spec(ws);r=rooms[c];r['spectators'].add(ws);await send(ws,{'type':'mopyon_watching' if r.get('game_type')=='mopyon' else 'watching','room':c,'spectator':True,'game_type':r.get('game_type','gomoku')});await broadcast(r)
 async def live(ws):
     out=[]
     for c,r in rooms.items():
@@ -861,8 +862,9 @@ async def invite_player(ws, target_id, duration, size, series_limit=10, game_typ
     if not target_ws: return await send(ws,{'type':'invite_result','success':False,'message':'Ce joueur n’est plus connecté.'})
     iid=secrets.token_urlsafe(12)
     invitations[iid]={'from_ws':ws,'to_ws':target_ws,'from':acct,'to_id':target_id,'duration':duration*60,'size':size,'series_limit':series_limit,'game_type':('mopyon' if game_type=='mopyon' else 'gomoku'),'created':time.monotonic()}
-    await send(target_ws,{'type':'game_invite','invitation_id':iid,'from_username':acct.get('username'),'duration_minutes':duration,'board_size':size,'series_limit':series_limit,'game_type':('mopyon' if game_type=='mopyon' else 'gomoku')})
-    await send(ws,{'type':'invite_result','success':True,'message':'Invitation envoyée.'})
+    event_type='mopyon_game_invite' if game_type=='mopyon' else 'game_invite'
+    await send(target_ws,{'type':event_type,'invitation_id':iid,'from_username':acct.get('username'),'duration_minutes':duration,'board_size':size,'series_limit':series_limit,'game_type':('mopyon' if game_type=='mopyon' else 'gomoku')})
+    await send(ws,{'type':'mopyon_invite_result' if game_type=='mopyon' else 'invite_result','success':True,'message':'Invitation envoyée.'})
 
 async def invite_response(ws, invitation_id, accepted):
     inv=invitations.pop(str(invitation_id or ''),None)
@@ -886,7 +888,8 @@ async def invite_response(ws, invitation_id, accepted):
     c=code(); r=room_base(inv['size'],inv['duration'],inv.get('series_limit',10),inv.get('game_type','gomoku')); rooms[c]=r
     p1=connected_accounts[inviter]; p2=connected_accounts[invitee]; t1=session(); t2=session()
     r['players']={1:{'socket':inviter,'connected':True,'session_token':t1,'username':p1['username'],'player_id':p1['player_id']},2:{'socket':invitee,'connected':True,'session_token':t2,'username':p2['username'],'player_id':p2['player_id']}}
-    await send(inviter,{'type':'direct_match','room':c,'player':1,'session_token':t1,'message':'🎮 Invitation acceptée !'}); await send(invitee,{'type':'direct_match','room':c,'player':2,'session_token':t2,'message':'🎮 Invitation acceptée !'})
+    event_type='mopyon_direct_match' if inv.get('game_type')=='mopyon' else 'direct_match'
+    await send(inviter,{'type':event_type,'room':c,'player':1,'session_token':t1,'message':'🎮 Invitation acceptée !','game_type':inv.get('game_type','gomoku')}); await send(invitee,{'type':event_type,'room':c,'player':2,'session_token':t2,'message':'🎮 Invitation acceptée !','game_type':inv.get('game_type','gomoku')})
     await broadcast(r)
 
 async def leave_match(ws, c):
@@ -1315,13 +1318,16 @@ async def handler(ws):
                     if requested_series not in (2,4,6,8,10): requested_series=10
                     await create(ws,requested_size,duration_seconds,requested_series)
                 elif t=='join':await join(ws,d.get('room',d.get('room_code',d.get('code'))))
-                elif t in ('watch','spectate'):await watch(ws,d.get('room',d.get('room_code',d.get('code'))))
+                elif t in ('watch','spectate','mopyon_watch'):await watch(ws,d.get('room',d.get('room_code',d.get('code'))))
                 elif t in ('stop_watching','leave_spectator'):
                     watched_room=next((rc for rc,rr in rooms.items() if ws in rr['spectators']),None)
                     remove_spec(ws)
                     if watched_room in rooms: await broadcast(rooms[watched_room])
                     await send(ws,{'type':'watch_stopped'})
                 elif t=='live_matches':await live(ws)
+                elif t=='mopyon_live_matches':
+                    matches=[{'room':c,'player1':pstate(r,1)['username'],'player2':pstate(r,2)['username'],'spectator_count':len(r['spectators']),'game_over':r['game_over']} for c,r in rooms.items() if r.get('game_type')=='mopyon' and len(r['players'])==2 and not r['game_over'] and all(p.get('connected') for p in r['players'].values())]
+                    await send(ws,{'type':'mopyon_live_matches','matches':matches})
                 elif t=='rooms_list':await rooms_list(ws)
                 elif t=='chat':await chat(ws,d.get('room'),d.get('message',d.get('text')))
                 elif t=='room_reaction':await room_reaction(ws,d.get('room'),d.get('emoji'))
