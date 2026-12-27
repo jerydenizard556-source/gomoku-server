@@ -423,6 +423,9 @@ async def disconnect(ws):
     for iid,inv in list(invitations.items()):
         if inv.get('from_ws') is ws or inv.get('to_ws') is ws:
             invitations.pop(iid,None)
+    for ttt_code_value, ttt_room_value in list(ttt_rooms.items()):
+        if ws in ttt_room_value.get('sockets',{}).values():
+            await ttt_leave(ws,ttt_code_value)
     connected_accounts.pop(ws,None)
     remove_spec(ws)
     for room_code,r in list(rooms.items()):
