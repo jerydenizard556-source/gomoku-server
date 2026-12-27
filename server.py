@@ -434,7 +434,8 @@ async def find_match(ws, duration_minutes=10, size=BOARD_SIZE, series_limit=10, 
         if series_limit not in (2,4,6,8,10): series_limit=10
     except (TypeError,ValueError):
         duration=START_TIME; board_size=BOARD_SIZE; series_limit=10
-    game_type='mopyon' if game_type=='mopyon' else 'gomoku'\n    prefs={'duration':duration,'size':board_size,'series_limit':series_limit,'game_type':game_type}
+    game_type='mopyon' if game_type=='mopyon' else 'gomoku'
+    prefs={'duration':duration,'size':board_size,'series_limit':series_limit,'game_type':game_type}
     remove_spec(ws)
     queue[:]=[x for x in queue if x is not ws]
     queued_match_settings.pop(ws,None)
