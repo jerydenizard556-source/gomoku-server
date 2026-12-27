@@ -447,7 +447,6 @@ async def move(ws,c,rr,cc):
     if r['game_over']:
         await record_result(r)
         await sync_tournament_result(r)
-    await sync_championship_result(r)
         await sync_championship_result(r)
     await broadcast(r)
 async def rematch_req(ws,c):
@@ -646,6 +645,7 @@ async def abandon_if_disconnected(room_code, player_number, marker):
     r['black_score']+=int(other==1); r['red_score']+=int(other==2)
     await record_result(r)
     await sync_tournament_result(r)
+    await sync_championship_result(r)
     await broadcast(r)
 
 async def disconnect(ws):
