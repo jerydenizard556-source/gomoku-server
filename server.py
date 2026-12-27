@@ -701,9 +701,12 @@ async def abandon_if_disconnected(room_code, player_number, marker):
     r['game_over']=True; r['winner']=other; r['draw']=False; r['abandonment']=True
     r['winning_line']=None; r['rematch_request']=None; r['undo_request']=None
     r['black_score']+=int(other==1); r['red_score']+=int(other==2)
-    await record_result(r)
-    await sync_tournament_result(r)
-    await sync_championship_result(r)
+    if r.get('friendly_series', True):
+        asyncio.create_task(finish_friendly_round(r))
+    else:
+        await record_result(r)
+        await sync_tournament_result(r)
+        await sync_championship_result(r)
     await broadcast(r)
 
 async def disconnect(ws):
