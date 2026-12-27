@@ -903,6 +903,28 @@ async def handler(ws):
                         await send(ws,{'type':'championship_detail_result','championship':item})
                     except Exception as ex: await send(ws,{'type':'championship_error','message':str(ex)})
                     continue
+                elif t=='championship_chat_history':
+                    acct=connected_accounts.get(ws)
+                    try:
+                        if not acct: raise championship.ChampionshipError('Konekte pou wè mesaj championship yo.')
+                        cid=str(d.get('championship_id') or '')
+                        messages=await asyncio.to_thread(championship.list_championship_messages,cid,str(acct['player_id']))
+                        await send(ws,{'type':'championship_chat_history_result','ok':True,'messages':messages})
+                    except Exception as ex: await send(ws,{'type':'championship_chat_history_result','ok':False,'message':str(ex),'messages':[]})
+                    continue
+                elif t=='championship_chat':
+                    acct=connected_accounts.get(ws)
+                    try:
+                        if not acct: raise championship.ChampionshipError('Konekte pou voye mesaj.')
+                        cid=str(d.get('championship_id') or '')
+                        result=await asyncio.to_thread(championship.championship_chat,cid,str(acct['player_id']),acct.get('username','Jwè'),str(d.get('message') or ''))
+                        members=await asyncio.to_thread(championship.championship_member_ids,cid)
+                        packet={'type':'championship_chat_result','ok':True,'messages':result['messages']}
+                        for peer,peer_acct in list(connected_accounts.items()):
+                            if str(peer_acct.get('player_id')) in members:
+                                await send(peer,packet)
+                    except Exception as ex: await send(ws,{'type':'championship_chat_result','ok':False,'message':str(ex)})
+                    continue
                 elif t=='championship_launch':
                     acct=connected_accounts.get(ws)
                     try:
