@@ -857,7 +857,11 @@ async def handler(ws):
                 t=d.get('type')
                 # Championship events are isolated from the existing tournament system.
                 if t=='championship_list':
-                    try: await send(ws,{'type':'championship_list_result','championships':await asyncio.to_thread(championship.list_championships)})
+                    try:
+                        acct=connected_accounts.get(ws)
+                        viewer_id=str(acct['player_id']) if acct else None
+                        items=await asyncio.to_thread(championship.list_championships,viewer_id)
+                        await send(ws,{'type':'championship_list_result','championships':items})
                     except Exception as ex: await send(ws,{'type':'championship_error','message':str(ex)})
                     continue
                 elif t=='championship_create':
