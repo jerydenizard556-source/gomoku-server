@@ -34,7 +34,7 @@ def init_schema():
         CREATE INDEX IF NOT EXISTS idx_championship_entries ON gomoku_championship_entries(championship_id);
         """)
 
-def _view(conn, cid):
+def _view(conn, cid, viewer_id=None):
     row = conn.execute("SELECT * FROM gomoku_championships WHERE championship_id=%s", (cid,)).fetchone()
     if not row:
         raise ChampionshipError("Championnat sa a pa egziste.")
@@ -49,12 +49,13 @@ def _view(conn, cid):
     row["players"] = players
     row["player_count"] = len(players)
     row["groups_count"] = row["max_players"] // 4
+    row["is_organizer"] = viewer_id is not None and str(row["organizer_id"]) == str(viewer_id)
     return row
 
-def list_championships():
+def list_championships(viewer_id=None):
     with _db() as conn:
         rows = conn.execute("SELECT championship_id FROM gomoku_championships ORDER BY created_at DESC LIMIT 50").fetchall()
-        return [_view(conn, r["championship_id"]) for r in rows]
+        return [_view(conn, r["championship_id"], viewer_id) for r in rows]
 
 def create_championship(organizer_id, title, max_players):
     title = str(title or "").strip()
@@ -67,7 +68,7 @@ def create_championship(organizer_id, title, max_players):
     with _db() as conn:
         conn.execute("INSERT INTO gomoku_championships(championship_id,organizer_id,title,max_players,created_at) VALUES(%s,%s,%s,%s,%s)",
                      (cid, str(organizer_id), title, capacity, int(time.time())))
-        return {"ok": True, "championship": _view(conn, cid), "message": "Championnat kreye."}
+        return {"ok": True, "championship": _view(conn, cid, organizer_id), "message": "Championnat kreye."}
 
 def join_championship(championship_id, player_id):
     with _db() as conn:
@@ -87,4 +88,4 @@ def join_championship(championship_id, player_id):
                 conn.execute("UPDATE gomoku_championship_entries SET group_no=%s WHERE championship_id=%s AND player_id=%s",
                              (idx // 4 + 1, str(championship_id), entry["player_id"]))
             conn.execute("UPDATE gomoku_championships SET status='groups_ready' WHERE championship_id=%s", (str(championship_id),))
-        return {"ok": True, "championship": _view(conn, str(championship_id)), "message": "Enskripsyon ou anrejistre."}
+        return {"ok": True, "championship": _view(conn, str(championship_id), player_id), "message": "Enskripsyon ou anrejistre."}
