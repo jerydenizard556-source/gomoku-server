@@ -608,6 +608,22 @@ async def ttt_move(ws,code_value,index):
     await ttt_send_state(room)
 
 
+
+async def ttt_leave(ws, code_value):
+    code=str(code_value or '').strip().upper()
+    room=ttt_rooms.get(code)
+    if not room: return
+    for side,peer in list(room.get('sockets',{}).items()):
+        if peer is ws:
+            room['sockets'].pop(side,None)
+            for other in list(room['sockets'].values()):
+                await send(other,{'type':'camera_peer_leave','room':code,'peer_id':str(id(ws))})
+                await send(other,{'type':'voice_peer_leave','room':code,'peer_id':str(id(ws))})
+            if room.get('status')!='finished':
+                room['status']='waiting'
+            return
+
+
 async def ttt_chat(ws, code_value, message):
     room=ttt_rooms.get(str(code_value or '').strip().upper())
     if not room or ws not in room.get('sockets',{}).values(): return
@@ -807,6 +823,7 @@ async def handler(ws):
                 if t=='ttt_create': await ttt_create(ws)
                 elif t=='ttt_join': await ttt_join(ws,d.get('room'))
                 elif t=='ttt_move': await ttt_move(ws,d.get('room'),d.get('index'))
+                elif t=='ttt_leave': await ttt_leave(ws,d.get('room'))
                 elif t=='restore_session':await restore_session(ws,d.get('account_token'))
                 elif t=='logout_session':await logout_session(ws,d.get('account_token'))
                 elif t=='online_players':await online_players(ws)
