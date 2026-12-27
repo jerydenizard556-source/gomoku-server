@@ -184,7 +184,7 @@ async def login(ws,l,p):
         if not row or not verify_password(p,row[3]): return await send(ws,{'type':'login_result','success':False,'message':'Pseudo/email oswa password la pa kòrèk.'})
         t=secrets.token_urlsafe(32); set_account(ws,row[0],row[1],row[2],t); await send(ws,{'type':'login_result','success':True,'message':'Login reyisi.','player_id':row[0],'username':row[1],'email':row[2],'account_token':t,'avatar_url':avatar_url_for(row[0]),'points':row[4] or 0,'wins':row[5] or 0,'losses':row[6] or 0,'draws':row[7] or 0,'level':1+int((row[4] or 0)//30)})
     except Exception as ex: print('Login error:',repr(ex)); await send(ws,{'type':'login_result','success':False,'message':'Erè pandan login.'})
-rooms={}; queue=[]
+rooms={}; queue=[]; queued_match_settings={}
 def code():
     while True:
         x=''.join(secrets.choice(string.ascii_uppercase+string.digits) for _ in range(6))
@@ -424,17 +424,35 @@ async def join(ws,c):
     if 2 in r['players']:
         return await send(ws,{'type':'error','message':'Room sa deja gen 2 jwè. Chwazi Spectateur.'})
     t=session();r['players'][2]={'socket':ws,'connected':True,'session_token':t,'username':username(ws,'Joueur 2'),'player_id':connected_accounts.get(ws,{}).get('player_id')};await send(ws,{'type':'joined','room':c,'player':2,'session_token':t,'username':r['players'][2]['username']});await broadcast(r)
-async def find_match(ws):
+async def find_match(ws, duration_minutes=10, size=BOARD_SIZE, series_limit=10):
     existing=active_room_for(ws)
     if existing: return await send(ws,{'type':'error','message':'Ou deja nan yon match.'})
-    remove_spec(ws);queue[:]=[x for x in queue if x is not ws]
-    if queue:
-        a=queue.pop(0);c=code();r=room_base();rooms[c]=r
+    try:
+        duration=max(60,min(1800,int(duration_minutes or 10)*60))
+        board_size=max(13,min(20,int(size or BOARD_SIZE)))
+        series_limit=int(series_limit)
+        if series_limit not in (2,4,6,8,10): series_limit=10
+    except (TypeError,ValueError):
+        duration=START_TIME; board_size=BOARD_SIZE; series_limit=10
+    prefs={'duration':duration,'size':board_size,'series_limit':series_limit}
+    remove_spec(ws)
+    queue[:]=[x for x in queue if x is not ws]
+    queued_match_settings.pop(ws,None)
+    match_index=next((i for i,other in enumerate(queue) if queued_match_settings.get(other,{'duration':START_TIME,'size':BOARD_SIZE,'series_limit':10})==prefs),None)
+    if match_index is not None:
+        a=queue.pop(match_index)
+        queued_match_settings.pop(a,None)
+        c=code();r=room_base(prefs['size'],prefs['duration'],prefs['series_limit']);rooms[c]=r
         n1=username(a,'Joueur 1');n2=username(ws,'Joueur 2');t1=session();t2=session();r['players']={1:{'socket':a,'connected':True,'session_token':t1,'username':n1,'player_id':connected_accounts.get(a,{}).get('player_id')},2:{'socket':ws,'connected':True,'session_token':t2,'username':n2,'player_id':connected_accounts.get(ws,{}).get('player_id')}}
-        await send(a,{'type':'match_found','room':c,'player':1,'session_token':t1,'username':n1,'message':'🎮 Adversaire trouvé ! Le match va commencer.'});await send(ws,{'type':'match_found','room':c,'player':2,'session_token':t2,'username':n2,'message':'🎮 Adversaire trouvé ! Le match va commencer.'});await broadcast(r)
-    else: queue.append(ws);await send(ws,{'type':'searching','message':'Ap chèche yon adversè...'})
+        message='🎮 Adversaire trouvé ! Série de '+str(series_limit)+' matchs. Le match va commencer.'
+        await send(a,{'type':'match_found','room':c,'player':1,'session_token':t1,'username':n1,'message':message});await send(ws,{'type':'match_found','room':c,'player':2,'session_token':t2,'username':n2,'message':message});await broadcast(r)
+    else:
+        queue.append(ws);queued_match_settings[ws]=prefs
+        await send(ws,{'type':'searching','message':'Ap chèche yon advèsè ki gen menm paramèt match yo...'})
 async def cancel(ws):
-    queue[:]=[x for x in queue if x is not ws];await send(ws,{'type':'match_cancelled'})
+    queue[:]=[x for x in queue if x is not ws]
+    queued_match_settings.pop(ws,None)
+    await send(ws,{'type':'match_cancelled'})
 async def watch(ws,c):
     if active_room_for(ws): return await send(ws,{'type':'watch_error','success':False,'message':'Ou deja ap jwe yon match.'})
     c=str(c or '').upper().strip()
@@ -729,6 +747,7 @@ async def abandon_if_disconnected(room_code, player_number, marker):
 
 async def disconnect(ws):
     queue[:]=[x for x in queue if x is not ws]
+    queued_match_settings.pop(ws,None)
     for iid,inv in list(invitations.items()):
         if inv.get('from_ws') is ws or inv.get('to_ws') is ws:
             invitations.pop(iid,None)
@@ -1250,7 +1269,7 @@ async def handler(ws):
                 elif t=='voice_join':await voice_join(ws,d.get('room'))
                 elif t=='voice_leave':await voice_leave(ws,d.get('room'))
                 elif t=='voice_signal':await voice_signal(ws,d.get('room'),d.get('to'),d.get('signal_type'),d.get('payload'))
-                elif t=='find_match':await find_match(ws)
+                elif t=='find_match':await find_match(ws,d.get('duration_minutes',10),d.get('board_size',BOARD_SIZE),d.get('series_limit',10))
                 elif t=='cancel_match':await cancel(ws)
                 elif t=='reconnect':await reconnect(ws,d.get('room'),d.get('player'),d.get('session_token'))
                 elif t=='move':await move(ws,d.get('room'),d.get('row'),d.get('col'))
