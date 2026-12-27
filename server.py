@@ -190,7 +190,11 @@ def code():
         x=''.join(secrets.choice(string.ascii_uppercase+string.digits) for _ in range(6))
         if x not in rooms:return x
 def board(): return [[0]*BOARD_SIZE for _ in range(BOARD_SIZE)]
-def room_base(size=BOARD_SIZE,duration=START_TIME): return {'board':[[0]*size for _ in range(size)],'board_size':size,'duration':duration,'players':{},'spectators':set(),'turn':1,'starter':1,'black_time':duration,'red_time':duration,'last_timer_update':time.monotonic(),'game_over':False,'winner':0,'draw':False,'abandonment':False,'black_score':0,'red_score':0,'game_number':1,'friendly_series':True,'series_limit':10,'series_complete':False,'series_winner':None,'series_transition_pending':False,'last_move':None,'last_move_was_win':False,'winning_line':None,'rematch_request':None,'undo_request':None,'move_history':[],'chat':[],'reactions':[],'stats_recorded':False}
+def room_base(size=BOARD_SIZE,duration=START_TIME,series_limit=10):
+    try: series_limit=int(series_limit)
+    except (TypeError,ValueError): series_limit=10
+    if series_limit not in (2,4,6,8,10): series_limit=10
+    return {'board':[[0]*size for _ in range(size)],'board_size':size,'duration':duration,'players':{},'spectators':set(),'turn':1,'starter':1,'black_time':duration,'red_time':duration,'last_timer_update':time.monotonic(),'game_over':False,'winner':0,'draw':False,'abandonment':False,'black_score':0,'red_score':0,'game_number':1,'friendly_series':True,'series_limit':series_limit,'series_complete':False,'series_winner':None,'series_transition_pending':False,'last_move':None,'last_move_was_win':False,'winning_line':None,'rematch_request':None,'undo_request':None,'move_history':[],'chat':[],'reactions':[],'stats_recorded':False}
 def new_room():
     c=code(); rooms[c]=room_base(); return c
 def session(): return secrets.token_urlsafe(32)
@@ -405,11 +409,11 @@ async def finish_friendly_round(r):
     if room_code:
         await broadcast(r)
 
-async def create(ws, size=BOARD_SIZE, duration=START_TIME):
+async def create(ws, size=BOARD_SIZE, duration=START_TIME, series_limit=10):
     existing=active_room_for(ws)
     if existing: return await send(ws,{'type':'error','message':'Ou deja nan yon match. Kite oswa fini match sa anvan.'})
     remove_spec(ws)
-    c=code();rooms[c]=room_base(max(13,min(20,int(size or BOARD_SIZE))),max(60,min(1800,int(duration or START_TIME))));r=rooms[c];t=session();r['players'][1]={'socket':ws,'connected':True,'session_token':t,'username':username(ws,'Joueur 1'),'player_id':connected_accounts.get(ws,{}).get('player_id')};await send(ws,{'type':'created','room':c,'player':1,'session_token':t,'username':r['players'][1]['username']});await broadcast(r)
+    c=code();rooms[c]=room_base(max(13,min(20,int(size or BOARD_SIZE))),max(60,min(1800,int(duration or START_TIME))),series_limit);r=rooms[c];t=session();r['players'][1]={'socket':ws,'connected':True,'session_token':t,'username':username(ws,'Joueur 1'),'player_id':connected_accounts.get(ws,{}).get('player_id')};await send(ws,{'type':'created','room':c,'player':1,'session_token':t,'username':r['players'][1]['username']});await broadcast(r)
 async def join(ws,c):
     existing=active_room_for(ws)
     if existing: return await send(ws,{'type':'error','message':'Ou deja nan yon match. Kite oswa fini match sa anvan.'})
@@ -511,8 +515,7 @@ async def rematch_req(ws,c):
     r=rooms[c];n=find(r,ws)
     if n is None or not r['game_over'] or r['rematch_request'] is not None:return
     if r.get('friendly_series', True) and not r.get('series_complete', False): return
-    final_winner = r.get('series_winner') if r.get('friendly_series', True) else r.get('winner')
-    if not r['draw'] and final_winner==n:return
+    # Both players may request a rematch once the full series is complete.
     r['rematch_request']=n;r['last_timer_update']=time.monotonic();await broadcast(r)
 async def rematch_resp(ws,c,accepted):
     c=str(c or '').upper().strip();
@@ -816,10 +819,13 @@ async def online_players(ws):
     await send(ws,{'type':'online_players','players':list(players.values())})
 
 invitations={}
-async def invite_player(ws, target_id, duration, size):
+async def invite_player(ws, target_id, duration, size, series_limit=10):
     acct=connected_accounts.get(ws)
     if not acct: return await send(ws,{'type':'invite_result','success':False,'message':'Connecte-toi pour inviter un joueur.'})
-    try: target_id=int(target_id); duration=max(1,min(30,int(duration))); size=max(13,min(20,int(size)))
+    try:
+        target_id=int(target_id); duration=max(1,min(30,int(duration))); size=max(13,min(20,int(size)))
+        series_limit=int(series_limit)
+        if series_limit not in (2,4,6,8,10): raise ValueError("series_limit")
     except: return await send(ws,{'type':'invite_result','success':False,'message':'Paramètres de défi invalides.'})
     now=time.monotonic()
     for old_id,old_inv in list(invitations.items()):
@@ -832,8 +838,8 @@ async def invite_player(ws, target_id, duration, size):
             target_ws=client
     if not target_ws: return await send(ws,{'type':'invite_result','success':False,'message':'Ce joueur n’est plus connecté.'})
     iid=secrets.token_urlsafe(12)
-    invitations[iid]={'from_ws':ws,'to_ws':target_ws,'from':acct,'to_id':target_id,'duration':duration*60,'size':size,'created':time.monotonic()}
-    await send(target_ws,{'type':'game_invite','invitation_id':iid,'from_username':acct.get('username'),'duration_minutes':duration,'board_size':size})
+    invitations[iid]={'from_ws':ws,'to_ws':target_ws,'from':acct,'to_id':target_id,'duration':duration*60,'size':size,'series_limit':series_limit,'created':time.monotonic()}
+    await send(target_ws,{'type':'game_invite','invitation_id':iid,'from_username':acct.get('username'),'duration_minutes':duration,'board_size':size,'series_limit':series_limit})
     await send(ws,{'type':'invite_result','success':True,'message':'Invitation envoyée.'})
 
 async def invite_response(ws, invitation_id, accepted):
@@ -855,7 +861,7 @@ async def invite_response(ws, invitation_id, accepted):
         if previous_room:
             await leave_match(participant, previous_room)
         remove_spec(participant)
-    c=code(); r=room_base(inv['size'],inv['duration']); rooms[c]=r
+    c=code(); r=room_base(inv['size'],inv['duration'],inv.get('series_limit',10)); rooms[c]=r
     p1=connected_accounts[inviter]; p2=connected_accounts[invitee]; t1=session(); t2=session()
     r['players']={1:{'socket':inviter,'connected':True,'session_token':t1,'username':p1['username'],'player_id':p1['player_id']},2:{'socket':invitee,'connected':True,'session_token':t2,'username':p2['username'],'player_id':p2['player_id']}}
     await send(inviter,{'type':'direct_match','room':c,'player':1,'session_token':t1,'message':'🎮 Invitation acceptée !'}); await send(invitee,{'type':'direct_match','room':c,'player':2,'session_token':t2,'message':'🎮 Invitation acceptée !'})
@@ -1208,7 +1214,7 @@ async def handler(ws):
                 elif t=='restore_session':await restore_session(ws,d.get('account_token'))
                 elif t=='logout_session':await logout_session(ws,d.get('account_token'))
                 elif t=='online_players':await online_players(ws)
-                elif t=='invite_player':await invite_player(ws,d.get('target_player_id'),d.get('duration_minutes',5),d.get('board_size',15))
+                elif t=='invite_player':await invite_player(ws,d.get('target_player_id'),d.get('duration_minutes',5),d.get('board_size',15),d.get('series_limit',10))
                 elif t=='invite_response':await invite_response(ws,d.get('invitation_id'),bool(d.get('accepted',False)))
                 elif t=='leave_match':await leave_match(ws,d.get('room'))
                 elif t=='undo_request':await undo_request(ws,d.get('room'))
@@ -1221,7 +1227,10 @@ async def handler(ws):
                     except (TypeError,ValueError): duration_seconds=START_TIME
                     try: requested_size=max(13,min(20,int(d.get('board_size',BOARD_SIZE) or BOARD_SIZE)))
                     except (TypeError,ValueError): requested_size=BOARD_SIZE
-                    await create(ws,requested_size,duration_seconds)
+                    try: requested_series=int(d.get('series_limit',10))
+                    except (TypeError,ValueError): requested_series=10
+                    if requested_series not in (2,4,6,8,10): requested_series=10
+                    await create(ws,requested_size,duration_seconds,requested_series)
                 elif t=='join':await join(ws,d.get('room',d.get('room_code',d.get('code'))))
                 elif t in ('watch','spectate'):await watch(ws,d.get('room',d.get('room_code',d.get('code'))))
                 elif t in ('stop_watching','leave_spectator'):
