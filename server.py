@@ -751,6 +751,9 @@ async def disconnect(ws):
     for iid,inv in list(invitations.items()):
         if inv.get('from_ws') is ws or inv.get('to_ws') is ws:
             invitations.pop(iid,None)
+    for ttt_code_value, ttt_room_value in list(ttt_rooms.items()):
+        if ws in ttt_room_value.get('sockets',{}).values():
+            await ttt_leave(ws,ttt_code_value)
     connected_accounts.pop(ws,None)
     remove_spec(ws)
     for room_code,r in list(rooms.items()):
@@ -962,6 +965,56 @@ async def ttt_move(ws,code_value,index):
     elif all(room['board']): room['status']='finished'; room['winner']='draw'
     else: room['turn']='O' if player=='X' else 'X'
     await ttt_send_state(room)
+
+
+async def ttt_leave(ws, code_value):
+    code=str(code_value or '').strip().upper()
+    room=ttt_rooms.get(code)
+    if not room: return
+    if ws not in room.get('sockets',{}).values(): return
+    for peer in list(room.get('sockets',{}).values()):
+        if peer is not ws:
+            await send(peer,{'type':'camera_peer_leave','room':code,'peer_id':str(id(ws))})
+            await send(peer,{'type':'voice_peer_leave','room':code,'peer_id':str(id(ws))})
+            await send(peer,{'type':'ttt_error','message':'Lòt jwè a kite chanm nan.'})
+    ttt_rooms.pop(code,None)
+
+async def ttt_chat(ws, code_value, message):
+    room=ttt_rooms.get(str(code_value or '').strip().upper())
+    if not room or ws not in room.get('sockets',{}).values(): return
+    msg=str(message or '').strip()[:300]
+    if not msg: return
+    account=connected_accounts.get(ws,{})
+    item={'sender':account.get('username','Jwè'),'text':msg,'time':int(time.time())}
+    room.setdefault('chat',[]).append(item); room['chat']=room['chat'][-80:]
+    for peer in list(room['sockets'].values()):
+        await send(peer,{'type':'ttt_chat_message','room':room['code'],'message':item})
+
+async def ttt_media_join(ws, code_value, media):
+    room=ttt_rooms.get(str(code_value or '').strip().upper())
+    if not room or ws not in room.get('sockets',{}).values(): return
+    peers=[{'peer_id':str(id(peer))} for peer in room['sockets'].values() if peer is not ws]
+    await send(ws,{'type':media+'_peer_list','room':room['code'],'self_id':str(id(ws)),'peers':peers})
+    for peer in list(room['sockets'].values()):
+        if peer is not ws: await send(peer,{'type':media+'_peer_join','room':room['code'],'peer_id':str(id(ws))})
+
+async def ttt_media_leave(ws, code_value, media):
+    room=ttt_rooms.get(str(code_value or '').strip().upper())
+    if not room or ws not in room.get('sockets',{}).values(): return
+    for peer in list(room['sockets'].values()):
+        if peer is not ws: await send(peer,{'type':media+'_peer_leave','room':room['code'],'peer_id':str(id(ws))})
+
+async def ttt_media_signal(ws, code_value, to, signal_type, payload, media):
+    room=ttt_rooms.get(str(code_value or '').strip().upper())
+    if not room or ws not in room.get('sockets',{}).values(): return
+    if str(signal_type or '') not in ('description','ice'): return
+    try: target_id=int(to)
+    except (TypeError,ValueError): return
+    target=next((peer for peer in room['sockets'].values() if peer is not ws and id(peer)==target_id),None)
+    safe_payload=payload if isinstance(payload,dict) else {}
+    if target is None or len(json.dumps(safe_payload))>12000: return
+    await send(target,{'type':media+'_signal','room':room['code'],'from_id':str(id(ws)),'signal_type':signal_type,'payload':safe_payload})
+
 
 async def handler(ws):
     try:
@@ -1241,6 +1294,17 @@ async def handler(ws):
                 elif t=='register':await register(ws,d.get('username'),d.get('email'),d.get('password'),d.get('password_confirmation'))
                 elif t=='login':await login(ws,d.get('login'),d.get('password'))
                 elif t=='leaderboard':await send_leaderboard(ws,d.get('period','all'))
+                elif t=='ttt_create': await ttt_create(ws)
+                elif t=='ttt_join': await ttt_join(ws,d.get('room'))
+                elif t=='ttt_move': await ttt_move(ws,d.get('room'),d.get('index'))
+                elif t=='ttt_leave': await ttt_leave(ws,d.get('room'))
+                elif t=='ttt_chat': await ttt_chat(ws,d.get('room'),d.get('message'))
+                elif t=='ttt_camera_join': await ttt_media_join(ws,d.get('room'),'camera')
+                elif t=='ttt_camera_leave': await ttt_media_leave(ws,d.get('room'),'camera')
+                elif t=='ttt_camera_signal': await ttt_media_signal(ws,d.get('room'),d.get('to'),d.get('signal_type'),d.get('payload'),'camera')
+                elif t=='ttt_voice_join': await ttt_media_join(ws,d.get('room'),'voice')
+                elif t=='ttt_voice_leave': await ttt_media_leave(ws,d.get('room'),'voice')
+                elif t=='ttt_voice_signal': await ttt_media_signal(ws,d.get('room'),d.get('to'),d.get('signal_type'),d.get('payload'),'voice')
                 elif t=='create':
                     try: duration_seconds=max(60,min(1800,int(d.get('duration_minutes',10) or 10)*60))
                     except (TypeError,ValueError): duration_seconds=START_TIME
