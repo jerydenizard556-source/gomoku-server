@@ -845,12 +845,12 @@ async def online_players(ws):
 invitations={}
 async def invite_player(ws, target_id, duration, size, series_limit=10, game_type='gomoku'):
     acct=connected_accounts.get(ws)
-    if not acct: return await send(ws,{'type':'invite_result','success':False,'message':'Connecte-toi pour inviter un joueur.'})
+    if not acct: return await send(ws,{'type':'mopyon_invite_result' if game_type=='mopyon' else 'invite_result','success':False,'message':'Connecte-toi pour inviter un joueur.'})
     try:
         target_id=int(target_id); duration=max(1,min(30,int(duration))); size=3 if game_type=='mopyon' else max(13,min(20,int(size)))
         series_limit=int(series_limit)
         if series_limit not in (2,4,6,8,10): raise ValueError("series_limit")
-    except: return await send(ws,{'type':'invite_result','success':False,'message':'Paramètres de défi invalides.'})
+    except: return await send(ws,{'type':'mopyon_invite_result' if game_type=='mopyon' else 'invite_result','success':False,'message':'Paramètres de défi invalides.'})
     now=time.monotonic()
     for old_id,old_inv in list(invitations.items()):
         if now-old_inv.get('created',0)>INVITATION_TTL_SECONDS: invitations.pop(old_id,None)
@@ -860,7 +860,7 @@ async def invite_player(ws, target_id, duration, size, series_limit=10, game_typ
     for client,a in list(connected_accounts.items()):
         if a.get('player_id')==target_id and client is not ws:
             target_ws=client
-    if not target_ws: return await send(ws,{'type':'invite_result','success':False,'message':'Ce joueur n’est plus connecté.'})
+    if not target_ws: return await send(ws,{'type':'mopyon_invite_result' if game_type=='mopyon' else 'invite_result','success':False,'message':'Ce joueur n’est plus connecté.'})
     iid=secrets.token_urlsafe(12)
     invitations[iid]={'from_ws':ws,'to_ws':target_ws,'from':acct,'to_id':target_id,'duration':duration*60,'size':size,'series_limit':series_limit,'game_type':('mopyon' if game_type=='mopyon' else 'gomoku'),'created':time.monotonic()}
     event_type='mopyon_game_invite' if game_type=='mopyon' else 'game_invite'
