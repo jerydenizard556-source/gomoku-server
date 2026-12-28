@@ -195,7 +195,7 @@ def send_password_reset_email_sync(recipient, code):
         'sender':{'name':'MR_JERY Gomoku','email':sender},
         'to':[{'email':recipient}],
         'subject':'MR_JERY Gomoku - Kòd rekiperasyon modpas',
-        'textContent':f"Bonjou,\\n\\nMen kòd pou rekipere kont MR_JERY Gomoku ou: {code}\\n\\nKòd sa a ap ekspire nan 10 minit. Ou gen 5 tantativ. Si se pa ou ki te mande kòd la, inyore mesaj sa a.\\n\\nEkip MR_JERY Gomoku"
+        'textContent':f"Bonjou,\n\nMen kòd pou rekipere kont MR_JERY Gomoku ou: {code}\n\nKòd sa a ap ekspire nan 10 minit. Ou gen 5 tantativ. Si se pa ou ki te mande kòd la, inyore mesaj sa a.\n\nEkip MR_JERY Gomoku"
     }
     req=urllib.request.Request('https://api.brevo.com/v3/smtp/email',data=json.dumps(payload).encode('utf-8'),headers={'accept':'application/json','api-key':api_key,'content-type':'application/json'},method='POST')
     try:
