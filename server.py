@@ -1,5 +1,5 @@
 import asyncio,json,secrets,string,time,os,hashlib,hmac,re,base64,uuid,math,urllib.request,urllib.error
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone
 from urllib.parse import urlsplit, parse_qs
 import websockets, psycopg, boto3
 from botocore.config import Config
@@ -78,23 +78,6 @@ def valid_email(x): return bool(x) and len(x)<=255 and re.fullmatch(r'[^@\s]+@[^
 connected_accounts={}
 account_tokens={}
 def token_hash(t): return hashlib.sha256(str(t).encode()).hexdigest()
-
-def flash_is_adult(birth):
-    if not isinstance(birth,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',birth): return False
-    try: born=date.fromisoformat(birth)
-    except ValueError: return False
-    today=datetime.now(timezone.utc).date()
-    years=today.year-born.year-((today.month,today.day)<(born.month,born.day))
-    return 18<=years<=125
-
-def flash_adult_confirmed(pid):
-    conn=ensure_db_connection()
-    if conn is None: return False
-    with conn.cursor() as c:
-        c.execute('SELECT adult_confirmed_at IS NOT NULL FROM players WHERE id=%s',(pid,))
-        row=c.fetchone()
-    return bool(row and row[0])
-
 
 AVATAR_BUCKET=os.environ.get('AVATAR_BUCKET','gomoku-avatars').strip()
 AVATAR_ENDPOINT=os.environ.get('AWS_ENDPOINT_URL_S3','').strip().rstrip('/')
@@ -176,8 +159,8 @@ def username(ws,fallback): return connected_accounts.get(ws,{}).get('username',f
 async def send(ws,d):
     try: await ws.send(json.dumps(d))
     except: pass
-async def register(ws,u,e,p,pc,birth=None):
-    if not flash_is_adult(birth): return await send(ws,{'type':'register_result','success':False,'age_required':True,'message':'Flash Gomoku rezève pou moun ki gen 18 an oswa plis. Antre dat nesans ou.'})
+async def register(ws,u,e,p,pc,adult_confirmed=None):
+    if adult_confirmed is not True: return await send(ws,{'type':'register_result','success':False,'age_required':True,'message':'Tanpri konfime ou gen 18 an oswa plis.'})
     db = ensure_db_connection()
     if db is None: return await send(ws,{'type':'register_result','success':False,'message':'Database pa disponib.'})
     u=str(u or '').strip(); e=str(e or '').strip().lower(); p=str(p or ''); pc=str(pc or '')
@@ -193,17 +176,14 @@ async def register(ws,u,e,p,pc,birth=None):
         c.execute('INSERT INTO players(username,email,password_hash,adult_confirmed_at) VALUES(%s,%s,%s,NOW()) RETURNING id',(u,e,hash_password(p))); pid=c.fetchone()[0]; c.close(); t=secrets.token_urlsafe(32); set_account(ws,pid,u,e,t)
         await send(ws,{'type':'register_result','success':True,'message':'Kont lan kreye avèk siksè.','player_id':pid,'username':u,'email':e,'account_token':t,'points':0,'wins':0,'losses':0,'draws':0,'level':1})
     except Exception as ex: print('Register error:',repr(ex)); await send(ws,{'type':'register_result','success':False,'message':'Erè pandan kreyasyon kont lan.'})
-async def login(ws,l,p,birth=None):
+async def login(ws,l,p):
     db = ensure_db_connection()
     if db is None: return await send(ws,{'type':'login_result','success':False,'message':'Database pa disponib.'})
     l=str(l or '').strip(); p=str(p or '')
     if not l or not p: return await send(ws,{'type':'login_result','success':False,'message':'Tanpri ranpli tout chan yo.'})
     try:
-        c=db.cursor(); c.execute('SELECT id,username,email,password_hash,points,wins,losses,draws,adult_confirmed_at FROM players WHERE LOWER(username)=LOWER(%s) OR LOWER(email)=LOWER(%s) LIMIT 1',(l,l)); row=c.fetchone(); c.close()
+        c=db.cursor(); c.execute('SELECT id,username,email,password_hash,points,wins,losses,draws FROM players WHERE LOWER(username)=LOWER(%s) OR LOWER(email)=LOWER(%s) LIMIT 1',(l,l)); row=c.fetchone(); c.close()
         if not row or not verify_password(p,row[3]): return await send(ws,{'type':'login_result','success':False,'message':'Pseudo/email oswa password la pa kòrèk.'})
-        if row[8] is None:
-            if not flash_is_adult(birth): return await send(ws,{'type':'login_result','success':False,'age_required':True,'message':'Konfime dat nesans ou. Flash Gomoku rezève pou moun ki gen 18 an oswa plis.'})
-            with db.cursor() as c: c.execute('UPDATE players SET adult_confirmed_at=NOW() WHERE id=%s AND adult_confirmed_at IS NULL',(row[0],))
         t=secrets.token_urlsafe(32); set_account(ws,row[0],row[1],row[2],t); await send(ws,{'type':'login_result','success':True,'message':'Login reyisi.','player_id':row[0],'username':row[1],'email':row[2],'account_token':t,'avatar_url':avatar_url_for(row[0]),'points':row[4] or 0,'wins':row[5] or 0,'losses':row[6] or 0,'draws':row[7] or 0,'level':1+int((row[4] or 0)//30)})
     except Exception as ex: print('Login error:',repr(ex)); await send(ws,{'type':'login_result','success':False,'message':'Erè pandan login.'})
 
@@ -423,7 +403,7 @@ def support_ai_guide(question):
 
 def support_ai_reserve(acct):
     with support_connection() as conn, conn.cursor() as cur:
-        cur.execute("SELECT 1 FROM account_sessions WHERE token_hash=%s AND player_id=%s",(token_hash(acct['account_token']),acct['player_id']))
+        cur.execute("SELECT 1 FROM account_sessions s JOIN players p ON p.id=s.player_id WHERE s.token_hash=%s AND s.player_id=%s AND p.adult_confirmed_at IS NOT NULL",(token_hash(acct['account_token']),acct['player_id']))
         if not cur.fetchone(): raise SupportError('Sesyon ou ekspire. Konekte ankò.')
         cur.execute("SELECT pg_advisory_xact_lock(610983272)")
         cur.execute("""CREATE TABLE IF NOT EXISTS flash_support_ai_usage (
@@ -500,6 +480,34 @@ def support_gemini_private_test():
     except Exception as exc:
         print('Flash Gemini private test: FAILED',type(exc).__name__,getattr(exc,'code',''),flush=True)
 
+def support_age_confirmed_sync(acct):
+    with support_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT p.adult_confirmed_at IS NOT NULL FROM players p JOIN account_sessions s ON s.player_id=p.id WHERE p.id=%s AND s.token_hash=%s",(acct['player_id'],token_hash(acct['account_token'])))
+        row=cur.fetchone()
+        if row is None: raise SupportError('Sesyon ou ekspire. Konekte ankò.')
+        return bool(row[0])
+
+def support_age_save_sync(acct):
+    with support_connection() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE players p SET adult_confirmed_at=COALESCE(p.adult_confirmed_at,NOW()) WHERE p.id=%s AND EXISTS (SELECT 1 FROM account_sessions s WHERE s.player_id=p.id AND s.token_hash=%s) RETURNING p.id",(acct['player_id'],token_hash(acct['account_token'])))
+        if cur.fetchone() is None: raise SupportError('Sesyon ou ekspire. Konekte ankò.')
+
+async def support_age_confirm(ws,data):
+    acct=connected_accounts.get(ws)
+    envelope={'type':'support_age_confirm_result','request_id':str(data.get('request_id',''))[:64],'success':False}
+    if not acct or not acct.get('account_token'):
+        return await send(ws,{**envelope,'message':'Konekte sou kont Flash ou an avan.'})
+    if data.get('adult_confirmed') is not True:
+        return await send(ws,{**envelope,'message':'Ou dwe konfime ou gen 18 an oswa plis.'})
+    try:
+        await asyncio.to_thread(support_age_save_sync,dict(acct))
+        await send(ws,{**envelope,'success':True,'adult_confirmed':True})
+    except SupportError as exc:
+        await send(ws,{**envelope,'message':str(exc)})
+    except Exception as exc:
+        print('Support age confirmation failed:',type(exc).__name__)
+        await send(ws,{**envelope,'message':'Konfimasyon an pa sove. Eseye ankò.'})
+
 async def support_ai_request(ws,data):
     request_id=str(data.get('request_id',''))[:64]
     acct=connected_accounts.get(ws)
@@ -508,12 +516,21 @@ async def support_ai_request(ws,data):
     envelope={'type':event,'request_id':request_id}
     if not acct or not acct.get('account_token'):
         return await send(ws,{**envelope,'success':False,'message':'Konekte sou kont Flash ou an avan.'})
+    try:
+        adult_confirmed=await asyncio.to_thread(support_age_confirmed_sync,dict(acct))
+    except SupportError as exc:
+        return await send(ws,{**envelope,'success':False,'message':str(exc)})
+    except Exception as exc:
+        print('Support age status failed:',type(exc).__name__)
+        return await send(ws,{**envelope,'success':False,'message':'Nou pa rive verifye konfimasyon laj la. Eseye ankò.'})
     if kind=='support_ai_status':
-        return await send(ws,{**envelope,'success':True,'configured':support_ai_geo_ok(acct,request_id,data.get('geo_proof'))})
+        return await send(ws,{**envelope,'success':True,'age_required':not adult_confirmed,'configured':adult_confirmed and support_ai_geo_ok(acct,request_id,data.get('geo_proof'))})
     try: question,messages=support_ai_validate(data)
     except SupportError as exc: return await send(ws,{**envelope,'success':False,'message':str(exc)})
     guide=support_ai_guide(question)
     topic=support_ai_topic(question)
+    if not adult_confirmed:
+        return await send(ws,{**envelope,'success':True,'age_required':True,'source':'guide','answer':guide,'reason':'age_required'})
     if not support_ai_geo_ok(acct,request_id,data.get('geo_proof')):
         return await send(ws,{**envelope,'success':True,'source':'guide','answer':guide,'reason':'not_configured'})
     if not topic:
@@ -1282,8 +1299,6 @@ async def restore_session(ws, token):
         except Exception as ex: print('Session restore error:',repr(ex))
     if not info:
         return await send(ws,{'type':'restore_session_result','success':False,'message':'Session invalide.'})
-    if not flash_adult_confirmed(info['player_id']):
-        return await send(ws,{'type':'restore_session_result','success':False,'age_required':True,'message':'Konekte epi konfime dat nesans ou pou kondisyon 18+ Flash Gomoku.'})
     set_account(ws,info['player_id'],info['username'],info['email'],token)
     stats=get_stats(info['player_id'])
     await send(ws,{'type':'restore_session_result','success':True,'player_id':info['player_id'],'username':info['username'],'email':info['email'],'account_token':token,'avatar_url':avatar_url_for(info['player_id']),**stats})
@@ -1790,9 +1805,10 @@ async def handler(ws):
                 elif t=='leave_match':await leave_match(ws,d.get('room'))
                 elif t=='undo_request':await undo_request(ws,d.get('room'))
                 elif t=='undo_response':await undo_response(ws,d.get('room'),bool(d.get('accepted',False)))
-                elif t=='register':await register(ws,d.get('username'),d.get('email'),d.get('password'),d.get('password_confirmation'),d.get('birth_date'))
-                elif t=='login':await login(ws,d.get('login'),d.get('password'),d.get('birth_date'))
+                elif t=='register':await register(ws,d.get('username'),d.get('email'),d.get('password'),d.get('password_confirmation'),d.get('adult_confirmed'))
+                elif t=='login':await login(ws,d.get('login'),d.get('password'))
                 elif t in ('support_submit','support_history'):await support_request(ws,d)
+                elif t=='support_age_confirm':await support_age_confirm(ws,d)
                 elif t in ('support_ai_status','support_ai_chat'):await support_ai_request(ws,d)
                 elif t=='password_reset_request':await request_password_reset(ws,d.get('email'))
                 elif t=='password_reset_confirm':await confirm_password_reset(ws,d.get('email'),d.get('code'),d.get('new_password'))
@@ -1876,7 +1892,7 @@ def health_response(connection, request):
                     c.execute('''SELECT p.id,p.username,p.email
                                  FROM account_sessions s
                                  JOIN players p ON p.id=s.player_id
-                                 WHERE s.token_hash=%s AND p.adult_confirmed_at IS NOT NULL''', (token_hash(token_value),))
+                                 WHERE s.token_hash=%s''', (token_hash(token_value),))
                     row = c.fetchone()
                     c.close()
                     if not row:
