@@ -1,4 +1,6 @@
-import asyncio,json,secrets,string,time,os,hashlib,hmac,re,base64,uuid,math
+import asyncio,json,secrets,string,time,os,hashlib,hmac,re,base64,uuid,math,smtplib
+from email.message import EmailMessage
+from datetime import datetime, timezone
 from urllib.parse import urlsplit, parse_qs
 import websockets, psycopg, boto3
 from botocore.config import Config
@@ -19,7 +21,7 @@ DATABASE_URL=os.environ.get('DATABASE_URL'); TOURNAMENT_PAYMENT_SECRET=os.enviro
 if DATABASE_URL:
     try:
         db=psycopg.connect(DATABASE_URL); db.autocommit=True
-        c=db.cursor(); c.execute('''CREATE TABLE IF NOT EXISTS players (id SERIAL PRIMARY KEY, username VARCHAR(50) UNIQUE NOT NULL, email VARCHAR(255) UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS points INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS wins INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS losses INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS draws INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS avatar_key TEXT"); c.execute('''CREATE TABLE IF NOT EXISTS account_sessions (token_hash VARCHAR(64) PRIMARY KEY, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute('''CREATE TABLE IF NOT EXISTS player_match_results (match_key VARCHAR(100) NOT NULL, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, result VARCHAR(8) NOT NULL CHECK (result IN ('win','loss','draw')), points_earned INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(match_key,player_id))'''); c.execute('CREATE INDEX IF NOT EXISTS idx_player_match_results_created ON player_match_results(created_at)'); c.close(); print('PostgreSQL database connected.')
+        c=db.cursor(); c.execute('''CREATE TABLE IF NOT EXISTS players (id SERIAL PRIMARY KEY, username VARCHAR(50) UNIQUE NOT NULL, email VARCHAR(255) UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS points INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS wins INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS losses INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS draws INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS avatar_key TEXT"); c.execute('''CREATE TABLE IF NOT EXISTS account_sessions (token_hash VARCHAR(64) PRIMARY KEY, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute('''CREATE TABLE IF NOT EXISTS password_reset_codes(player_id INTEGER PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE, code_hash TEXT NOT NULL, salt TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, send_count INTEGER NOT NULL DEFAULT 1, window_started_at TIMESTAMPTZ NOT NULL, last_sent_at TIMESTAMPTZ NOT NULL)'''); c.execute('''CREATE TABLE IF NOT EXISTS player_match_results (match_key VARCHAR(100) NOT NULL, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, result VARCHAR(8) NOT NULL CHECK (result IN ('win','loss','draw')), points_earned INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(match_key,player_id))'''); c.execute('CREATE INDEX IF NOT EXISTS idx_player_match_results_created ON player_match_results(created_at)'); c.close(); print('PostgreSQL database connected.')
     except Exception as e: print('Database connection error:',repr(e)); db=None
 
 # Additive tournament schema; existing tables and game features are preserved.
@@ -184,6 +186,108 @@ async def login(ws,l,p):
         if not row or not verify_password(p,row[3]): return await send(ws,{'type':'login_result','success':False,'message':'Pseudo/email oswa password la pa kòrèk.'})
         t=secrets.token_urlsafe(32); set_account(ws,row[0],row[1],row[2],t); await send(ws,{'type':'login_result','success':True,'message':'Login reyisi.','player_id':row[0],'username':row[1],'email':row[2],'account_token':t,'avatar_url':avatar_url_for(row[0]),'points':row[4] or 0,'wins':row[5] or 0,'losses':row[6] or 0,'draws':row[7] or 0,'level':1+int((row[4] or 0)//30)})
     except Exception as ex: print('Login error:',repr(ex)); await send(ws,{'type':'login_result','success':False,'message':'Erè pandan login.'})
+
+def send_password_reset_email_sync(recipient, code):
+    host=os.environ.get('SMTP_HOST','').strip()
+    username=os.environ.get('SMTP_USERNAME','').strip()
+    password=os.environ.get('SMTP_PASSWORD','')
+    sender=os.environ.get('SMTP_FROM','').strip() or username
+    if not host or not sender:
+        raise RuntimeError('SMTP_HOST and SMTP_FROM are required')
+    port=int(os.environ.get('SMTP_PORT','587'))
+    msg=EmailMessage()
+    msg['Subject']='MR_JERY Gomoku - Kòd rekiperasyon modpas'
+    msg['From']=sender
+    msg['To']=recipient
+    msg.set_content(f"Bonjou,\\n\\nMen kòd pou rekipere kont MR_JERY Gomoku ou: {code}\\n\\nKòd sa a ap ekspire nan 10 minit. Ou gen 5 tantativ. Si se pa ou ki te mande kòd la, inyore mesaj sa a.\\n\\nEkip MR_JERY Gomoku")
+    if os.environ.get('SMTP_USE_SSL','').strip().lower() in ('1','true','yes') or port==465:
+        with smtplib.SMTP_SSL(host,port,timeout=15) as server:
+            if username: server.login(username,password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(host,port,timeout=15) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            if username: server.login(username,password)
+            server.send_message(msg)
+
+async def request_password_reset(ws,email):
+    email=str(email or '').strip().lower()
+    if not valid_email(email):
+        return await send(ws,{'type':'password_reset_request_result','success':False,'message':'Antre yon adrès imèl ki valid.'})
+    db=ensure_db_connection()
+    if db is None:
+        return await send(ws,{'type':'password_reset_request_result','success':False,'message':'Sèvis rekiperasyon an pa disponib kounye a.'})
+    try:
+        with db.cursor() as c:
+            c.execute('SELECT id,email FROM players WHERE LOWER(email)=LOWER(%s) LIMIT 1',(email,))
+            player=c.fetchone()
+        if not player:
+            return await send(ws,{'type':'password_reset_request_result','success':True,'message':'Si kont lan egziste, kòd la ap rive nan imèl la. Tcheke bwat resepsyon ak spam.'})
+        with db.cursor() as c:
+            c.execute('SELECT send_count,window_started_at,last_sent_at FROM password_reset_codes WHERE player_id=%s',(player[0],))
+            previous=c.fetchone()
+        now=datetime.now(timezone.utc)
+        if previous:
+            if previous[2] and (now-previous[2]).total_seconds()<60:
+                return await send(ws,{'type':'password_reset_request_result','success':False,'message':'Tann 60 segonn anvan ou mande yon lòt kòd.'})
+            count=previous[0] if previous[1] and (now-previous[1]).total_seconds()<3600 else 0
+            if count>=5:
+                return await send(ws,{'type':'password_reset_request_result','success':False,'message':'Ou rive nan limit demann yo. Eseye ankò nan yon èdtan.'})
+        else:
+            count=0
+        code=f"{secrets.randbelow(1000000):06d}"
+        salt=secrets.token_hex(16)
+        secret=os.environ.get('PASSWORD_RESET_SECRET') or DATABASE_URL or 'mrjery-password-reset'
+        code_hash=hmac.new(secret.encode(),(salt+code).encode(),hashlib.sha256).hexdigest()
+        with db.cursor() as c:
+            c.execute('''INSERT INTO password_reset_codes(player_id,code_hash,salt,expires_at,attempts,send_count,window_started_at,last_sent_at)
+                VALUES(%s,%s,%s,NOW()+INTERVAL '10 minutes',0,%s,%s,NOW())
+                ON CONFLICT(player_id) DO UPDATE SET code_hash=EXCLUDED.code_hash,salt=EXCLUDED.salt,expires_at=EXCLUDED.expires_at,attempts=0,
+                send_count=CASE WHEN password_reset_codes.window_started_at > NOW()-INTERVAL '1 hour' THEN password_reset_codes.send_count+1 ELSE 1 END,
+                window_started_at=CASE WHEN password_reset_codes.window_started_at > NOW()-INTERVAL '1 hour' THEN password_reset_codes.window_started_at ELSE NOW() END,
+                last_sent_at=NOW()''',(player[0],code_hash,salt,(count+1 if previous and count else 1),now))
+        try:
+            await asyncio.to_thread(send_password_reset_email_sync,player[1],code)
+        except Exception:
+            with db.cursor() as c: c.execute('DELETE FROM password_reset_codes WHERE player_id=%s',(player[0],))
+            raise
+        return await send(ws,{'type':'password_reset_request_result','success':True,'message':'Si kont lan egziste, kòd la ap rive nan imèl la. Tcheke bwat resepsyon ak spam.'})
+    except Exception as ex:
+        print('Password reset email/request error:',repr(ex))
+        return await send(ws,{'type':'password_reset_request_result','success':False,'message':'Sèvis imèl la poko pare. Kontakte sipò MR_JERY.'})
+
+async def confirm_password_reset(ws,email,code,new_password):
+    email=str(email or '').strip().lower(); code=str(code or '').strip(); new_password=str(new_password or '')
+    if not valid_email(email) or not re.fullmatch(r'\\d{6}',code):
+        return await send(ws,{'type':'password_reset_confirm_result','success':False,'message':'Imèl oswa kòd la pa valid.'})
+    if len(new_password)<8:
+        return await send(ws,{'type':'password_reset_confirm_result','success':False,'message':'Nouvo modpas la dwe genyen omwen 8 karaktè.'})
+    db=ensure_db_connection()
+    if db is None:
+        return await send(ws,{'type':'password_reset_confirm_result','success':False,'message':'Sèvis rekiperasyon an pa disponib.'})
+    try:
+        with db.cursor() as c:
+            c.execute('''SELECT p.id,r.code_hash,r.salt,r.expires_at,r.attempts FROM players p
+                         JOIN password_reset_codes r ON r.player_id=p.id WHERE LOWER(p.email)=LOWER(%s)''',(email,))
+            row=c.fetchone()
+        if not row or row[4]>=5 or row[3] <= datetime.now(timezone.utc):
+            return await send(ws,{'type':'password_reset_confirm_result','success':False,'message':'Kòd la pa valid oswa li ekspire. Mande yon lòt kòd.'})
+        with db.cursor() as c:
+            c.execute('UPDATE password_reset_codes SET attempts=attempts+1 WHERE player_id=%s',(row[0],))
+        secret=os.environ.get('PASSWORD_RESET_SECRET') or DATABASE_URL or 'mrjery-password-reset'
+        candidate=hmac.new(secret.encode(),(row[2]+code).encode(),hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(candidate,row[1]):
+            return await send(ws,{'type':'password_reset_confirm_result','success':False,'message':'Kòd la pa kòrèk. Verifye l epi eseye ankò.'})
+        with db.cursor() as c:
+            c.execute('UPDATE players SET password_hash=%s WHERE id=%s',(hash_password(new_password),row[0]))
+            c.execute('DELETE FROM password_reset_codes WHERE player_id=%s',(row[0],))
+            c.execute('DELETE FROM account_sessions WHERE player_id=%s',(row[0],))
+        return await send(ws,{'type':'password_reset_confirm_result','success':True,'message':'Modpas ou chanje avèk siksè. Konekte ak nouvo modpas la.'})
+    except Exception as ex:
+        print('Password reset confirm error:',repr(ex))
+        return await send(ws,{'type':'password_reset_confirm_result','success':False,'message':'Chanjman modpas la pa reyisi. Eseye ankò.'})
 rooms={}; queue=[]; queued_match_settings={}
 def code():
     while True:
@@ -1366,6 +1470,8 @@ async def handler(ws):
                 elif t=='undo_response':await undo_response(ws,d.get('room'),bool(d.get('accepted',False)))
                 elif t=='register':await register(ws,d.get('username'),d.get('email'),d.get('password'),d.get('password_confirmation'))
                 elif t=='login':await login(ws,d.get('login'),d.get('password'))
+                elif t=='password_reset_request':await request_password_reset(ws,d.get('email'))
+                elif t=='password_reset_confirm':await confirm_password_reset(ws,d.get('email'),d.get('code'),d.get('new_password'))
                 elif t=='leaderboard':await send_leaderboard(ws,d.get('period','all'))
                 elif t=='match_history':await send_match_history(ws)
                 elif t=='ttt_create': await ttt_create(ws)
