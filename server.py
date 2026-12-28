@@ -199,7 +199,7 @@ def send_password_reset_email_sync(recipient, code):
     msg['Subject']='MR_JERY Gomoku - Kòd rekiperasyon modpas'
     msg['From']=sender
     msg['To']=recipient
-    msg.set_content(f"Bonjou,\\n\\nMen kòd pou rekipere kont MR_JERY Gomoku ou: {code}\\n\\nKòd sa a ap ekspire nan 10 minit. Ou gen 5 tantativ. Si se pa ou ki te mande kòd la, inyore mesaj sa a.\\n\\nEkip MR_JERY Gomoku")
+    msg.set_content(f"Bonjou,\n\nMen kòd pou rekipere kont MR_JERY Gomoku ou: {code}\n\nKòd sa a ap ekspire nan 10 minit. Ou gen 5 tantativ. Si se pa ou ki te mande kòd la, inyore mesaj sa a.\n\nEkip MR_JERY Gomoku")
     if os.environ.get('SMTP_USE_SSL','').strip().lower() in ('1','true','yes') or port==465:
         with smtplib.SMTP_SSL(host,port,timeout=15) as server:
             if username: server.login(username,password)
@@ -260,7 +260,7 @@ async def request_password_reset(ws,email):
 
 async def confirm_password_reset(ws,email,code,new_password):
     email=str(email or '').strip().lower(); code=str(code or '').strip(); new_password=str(new_password or '')
-    if not valid_email(email) or not re.fullmatch(r'\\d{6}',code):
+    if not valid_email(email) or not re.fullmatch(r'\d{6}',code):
         return await send(ws,{'type':'password_reset_confirm_result','success':False,'message':'Imèl oswa kòd la pa valid.'})
     if len(new_password)<8:
         return await send(ws,{'type':'password_reset_confirm_result','success':False,'message':'Nouvo modpas la dwe genyen omwen 8 karaktè.'})
