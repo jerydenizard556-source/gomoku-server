@@ -245,10 +245,12 @@ def calculate_elo_changes(player_a_rating, player_b_rating, winner):
 
 async def record_result(r):
     if r.get('stats_recorded') or not r.get('game_over'): return
-    r['stats_recorded']=True
+    # Friendly Gomoku/Mopyon series must affect ELO once, after the full series ends.
+    if r.get('friendly_series', True) and not r.get('series_complete', False): return
     match_key=str(r.setdefault('result_id',secrets.token_urlsafe(24)))
     database=ensure_db_connection()
     if database is None: return
+    r['stats_recorded']=True
     participants=[]
     for n in (1,2):
         p=r.get('players',{}).get(n,{})
@@ -304,17 +306,28 @@ async def send_leaderboard(ws, period='all'):
         if period=='all':
             c.execute('''SELECT id,username,points,wins,losses,draws,(wins+losses+draws) AS matches_played
                          FROM players ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(username) ASC LIMIT 200''')
-        else:
-            interval='7 days' if period=='week' else '30 days'
+        elif period=='month':
+            # Calendar month, not a rolling 30-day window.
             c.execute('''SELECT p.id,p.username,COALESCE(SUM(h.points_earned),0) AS points,
                                 COUNT(*) FILTER (WHERE h.result='win') AS wins,
                                 COUNT(*) FILTER (WHERE h.result='loss') AS losses,
                                 COUNT(*) FILTER (WHERE h.result='draw') AS draws,
                                 COUNT(h.player_id) AS matches_played
                          FROM players p JOIN player_match_results h ON h.player_id=p.id
-                         WHERE h.created_at >= CURRENT_TIMESTAMP - (%s)::interval
+                         WHERE h.created_at >= date_trunc('month', CURRENT_TIMESTAMP)
+                           AND h.created_at < date_trunc('month', CURRENT_TIMESTAMP) + INTERVAL '1 month'
                          GROUP BY p.id,p.username
-                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(p.username) ASC LIMIT 200''',(interval,))
+                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(p.username) ASC LIMIT 200''')
+        else:
+            c.execute('''SELECT p.id,p.username,COALESCE(SUM(h.points_earned),0) AS points,
+                                COUNT(*) FILTER (WHERE h.result='win') AS wins,
+                                COUNT(*) FILTER (WHERE h.result='loss') AS losses,
+                                COUNT(*) FILTER (WHERE h.result='draw') AS draws,
+                                COUNT(h.player_id) AS matches_played
+                         FROM players p JOIN player_match_results h ON h.player_id=p.id
+                         WHERE h.created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'
+                         GROUP BY p.id,p.username
+                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(p.username) ASC LIMIT 200''')
         rows=c.fetchall(); c.close()
         players=[]
         for row in rows:
