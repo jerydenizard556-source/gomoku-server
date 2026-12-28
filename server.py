@@ -1017,6 +1017,21 @@ async def ttt_move(ws,code_value,index):
     if win: room['status']='finished'; room['winner']=win
     elif all(room['board']): room['status']='finished'; room['winner']='draw'
     else: room['turn']='O' if player=='X' else 'X'
+    if room['status']=='finished':
+        # Save Mopyon 3x3 results in the same official player history and shared ELO.
+        result_room={
+            'game_over':True,
+            'friendly_series':False,
+            'players':{
+                1:{'player_id':room['ids'].get('X')},
+                2:{'player_id':room['ids'].get('O')}
+            },
+            'winner':1 if room['winner']=='X' else (2 if room['winner']=='O' else 0),
+            'draw':room['winner']=='draw',
+            'result_id':'mopyon3x3:'+str(room['code']),
+            'stats_recorded':False
+        }
+        await record_result(result_room)
     await ttt_send_state(room)
 
 
