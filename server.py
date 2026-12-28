@@ -308,7 +308,7 @@ async def send_leaderboard(ws, period='all'):
                          FROM players ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(username) ASC LIMIT 200''')
         elif period=='month':
             # Calendar month, not a rolling 30-day window.
-            c.execute('''SELECT p.id,p.username,COALESCE(SUM(h.points_earned),0) AS points,
+            c.execute('''SELECT p.id,p.username,GREATEST(0,COALESCE(SUM(h.points_earned),0)) AS points,
                                 COUNT(*) FILTER (WHERE h.result='win') AS wins,
                                 COUNT(*) FILTER (WHERE h.result='loss') AS losses,
                                 COUNT(*) FILTER (WHERE h.result='draw') AS draws,
@@ -319,7 +319,7 @@ async def send_leaderboard(ws, period='all'):
                          GROUP BY p.id,p.username
                          ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(p.username) ASC LIMIT 200''')
         else:
-            c.execute('''SELECT p.id,p.username,COALESCE(SUM(h.points_earned),0) AS points,
+            c.execute('''SELECT p.id,p.username,GREATEST(0,COALESCE(SUM(h.points_earned),0)) AS points,
                                 COUNT(*) FILTER (WHERE h.result='win') AS wins,
                                 COUNT(*) FILTER (WHERE h.result='loss') AS losses,
                                 COUNT(*) FILTER (WHERE h.result='draw') AS draws,
