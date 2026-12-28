@@ -1,5 +1,4 @@
-import asyncio,json,secrets,string,time,os,hashlib,hmac,re,base64,uuid,math,smtplib
-from email.message import EmailMessage
+import asyncio,json,secrets,string,time,os,hashlib,hmac,re,base64,uuid,math,urllib.request,urllib.error
 from datetime import datetime, timezone
 from urllib.parse import urlsplit, parse_qs
 import websockets, psycopg, boto3
@@ -188,29 +187,23 @@ async def login(ws,l,p):
     except Exception as ex: print('Login error:',repr(ex)); await send(ws,{'type':'login_result','success':False,'message':'Erè pandan login.'})
 
 def send_password_reset_email_sync(recipient, code):
-    host=os.environ.get('SMTP_HOST','').strip()
-    username=os.environ.get('SMTP_USERNAME','').strip()
-    password=os.environ.get('SMTP_PASSWORD','')
-    sender=os.environ.get('SMTP_FROM','').strip() or username
-    if not host or not sender:
-        raise RuntimeError('SMTP_HOST and SMTP_FROM are required')
-    port=int(os.environ.get('SMTP_PORT','587'))
-    msg=EmailMessage()
-    msg['Subject']='MR_JERY Gomoku - Kòd rekiperasyon modpas'
-    msg['From']=sender
-    msg['To']=recipient
-    msg.set_content(f"Bonjou,\n\nMen kòd pou rekipere kont MR_JERY Gomoku ou: {code}\n\nKòd sa a ap ekspire nan 10 minit. Ou gen 5 tantativ. Si se pa ou ki te mande kòd la, inyore mesaj sa a.\n\nEkip MR_JERY Gomoku")
-    if os.environ.get('SMTP_USE_SSL','').strip().lower() in ('1','true','yes') or port==465:
-        with smtplib.SMTP_SSL(host,port,timeout=15) as server:
-            if username: server.login(username,password)
-            server.send_message(msg)
-    else:
-        with smtplib.SMTP(host,port,timeout=15) as server:
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
-            if username: server.login(username,password)
-            server.send_message(msg)
+    api_key=os.environ.get('BREVO_API_KEY','').strip()
+    sender=os.environ.get('RESET_EMAIL_FROM','').strip()
+    if not api_key or not sender:
+        raise RuntimeError('BREVO_API_KEY and RESET_EMAIL_FROM are required')
+    payload={
+        'sender':{'name':'MR_JERY Gomoku','email':sender},
+        'to':[{'email':recipient}],
+        'subject':'MR_JERY Gomoku - Kòd rekiperasyon modpas',
+        'textContent':f"Bonjou,\\n\\nMen kòd pou rekipere kont MR_JERY Gomoku ou: {code}\\n\\nKòd sa a ap ekspire nan 10 minit. Ou gen 5 tantativ. Si se pa ou ki te mande kòd la, inyore mesaj sa a.\\n\\nEkip MR_JERY Gomoku"
+    }
+    req=urllib.request.Request('https://api.brevo.com/v3/smtp/email',data=json.dumps(payload).encode('utf-8'),headers={'accept':'application/json','api-key':api_key,'content-type':'application/json'},method='POST')
+    try:
+        with urllib.request.urlopen(req,timeout=15) as response:
+            if response.status not in (200,201,202):
+                raise RuntimeError(f'Brevo email API returned HTTP {response.status}')
+    except urllib.error.HTTPError as ex:
+        raise RuntimeError(f'Brevo email API rejected the request: HTTP {ex.code}') from ex
 
 async def request_password_reset(ws,email):
     email=str(email or '').strip().lower()
