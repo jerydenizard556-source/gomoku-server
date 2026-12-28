@@ -788,11 +788,11 @@ async def abandon_if_disconnected(room_code, player_number, marker):
     r['winning_line']=None; r['rematch_request']=None; r['undo_request']=None
     r['black_score']+=int(other==1); r['red_score']+=int(other==2)
     if r.get('friendly_series', True):
-        asyncio.create_task(finish_friendly_round(r))
-    else:
-        await record_result(r)
-        await sync_tournament_result(r)
-        await sync_championship_result(r)
+        r['series_complete']=True
+        r['series_winner']=other
+    await record_result(r)
+    await sync_tournament_result(r)
+    await sync_championship_result(r)
     await broadcast(r)
 
 async def disconnect(ws):
@@ -827,6 +827,8 @@ async def disconnect(ws):
                     r['game_over']=True; r['winner']=other; r['draw']=False; r['abandonment']=True
                     r['winning_line']=None; r['rematch_request']=None; r['undo_request']=None
                     r['black_score']+=int(other==1); r['red_score']+=int(other==2)
+                    if r.get('friendly_series', True):
+                        r['series_complete']=True; r['series_winner']=other
                     await record_result(r)
                     await sync_tournament_result(r)
                     await sync_championship_result(r)
@@ -956,6 +958,8 @@ async def leave_match(ws, c):
         r['winning_line']=None; r['rematch_request']=None; r['undo_request']=None
         if r['winner']:
             r['black_score']+=int(other==1); r['red_score']+=int(other==2)
+            if r.get('friendly_series', True):
+                r['series_complete']=True; r['series_winner']=other
             await record_result(r)
             await sync_tournament_result(r)
             await sync_championship_result(r)
