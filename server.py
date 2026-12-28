@@ -295,6 +295,40 @@ async def record_result(r):
         print('Stats update error:',repr(e))
         r['stats_recorded']=False
 
+async def send_match_history(ws):
+    account = connected_accounts.get(ws)
+    if not account:
+        return await send(ws, {'type':'match_history_result','success':False,'message':'Konekte sou kont ou pou wè achiv yo.','matches':[]})
+    database = ensure_db_connection()
+    if database is None:
+        return await send(ws, {'type':'match_history_result','success':False,'message':'Achiv yo pa disponib kounye a.','matches':[]})
+    try:
+        with database.cursor() as c:
+            c.execute('''SELECT h.match_key,h.result,h.points_earned,h.created_at,
+                                COALESCE(op.username,'Jwè') AS opponent
+                         FROM player_match_results h
+                         LEFT JOIN player_match_results other
+                           ON other.match_key=h.match_key AND other.player_id<>h.player_id
+                         LEFT JOIN players op ON op.id=other.player_id
+                         WHERE h.player_id=%s
+                         ORDER BY h.created_at DESC,h.match_key DESC
+                         LIMIT 200''', (int(account['player_id']),))
+            rows = c.fetchall()
+        matches = []
+        for match_key,result,points_earned,created_at,opponent in rows:
+            matches.append({
+                'match_key': str(match_key),
+                'result': str(result or 'unknown'),
+                'points_earned': int(points_earned or 0),
+                'created_at': created_at.isoformat() if created_at else None,
+                'opponent': str(opponent or 'Jwè')
+            })
+        await send(ws, {'type':'match_history_result','success':True,'matches':matches})
+    except Exception as ex:
+        print('Match history error:',repr(ex))
+        await send(ws, {'type':'match_history_result','success':False,'message':'Pa kapab chaje achiv yo kounye a.','matches':[]})
+
+
 async def send_leaderboard(ws, period='all'):
     database=ensure_db_connection()
     if database is None:
@@ -1313,6 +1347,7 @@ async def handler(ws):
                 elif t=='register':await register(ws,d.get('username'),d.get('email'),d.get('password'),d.get('password_confirmation'))
                 elif t=='login':await login(ws,d.get('login'),d.get('password'))
                 elif t=='leaderboard':await send_leaderboard(ws,d.get('period','all'))
+                elif t=='match_history':await send_match_history(ws)
                 elif t=='ttt_create': await ttt_create(ws)
                 elif t=='ttt_join': await ttt_join(ws,d.get('room'))
                 elif t=='ttt_move': await ttt_move(ws,d.get('room'),d.get('index'))
