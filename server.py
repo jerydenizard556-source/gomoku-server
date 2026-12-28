@@ -318,6 +318,7 @@ async def send_match_history(ws):
         for match_key,result,points_earned,created_at,opponent in rows:
             matches.append({
                 'match_key': str(match_key),
+                'game_type': 'Mopyon 3×3' if str(match_key).startswith('mopyon3x3:') else 'Match ofisyèl',
                 'result': str(result or 'unknown'),
                 'points_earned': int(points_earned or 0),
                 'created_at': created_at.isoformat() if created_at else None,
