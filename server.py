@@ -205,6 +205,133 @@ def send_password_reset_email_sync(recipient, code):
     except urllib.error.HTTPError as ex:
         raise RuntimeError(f'Brevo email API rejected the request: HTTP {ex.code}') from ex
 
+
+# Customer support: isolated, authenticated and rate-limited. No secrets leave the server.
+SUPPORT_CATEGORIES = {
+    'account': 'Kont ak koneksyon', 'technical': 'Pwoblèm teknik',
+    'match': 'Match, klasman ak konpetisyon', 'payment': 'Wallet ak peman',
+    'report': 'Rapòte yon jwè', 'other': 'Lòt demann'
+}
+class SupportError(Exception): pass
+
+def support_connection():
+    if not DATABASE_URL:
+        raise SupportError('Sèvis sipò a pa disponib kounye a.')
+    return psycopg.connect(DATABASE_URL, connect_timeout=10)
+
+def support_prepare(cur, acct):
+    cur.execute("SELECT 1 FROM account_sessions WHERE token_hash=%s AND player_id=%s",
+                (token_hash(acct['account_token']), acct['player_id']))
+    if not cur.fetchone():
+        raise SupportError('Sesyon ou ekspire. Konekte ankò.')
+    cur.execute("SELECT pg_advisory_xact_lock(610983271)")
+    cur.execute("""CREATE TABLE IF NOT EXISTS flash_support_tickets (
+        id UUID PRIMARY KEY, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+        category TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL,
+        email_status TEXT NOT NULL DEFAULT 'pending' CHECK(email_status IN ('pending','sent','failed')),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )""")
+    cur.execute("CREATE INDEX IF NOT EXISTS flash_support_player_date ON flash_support_tickets(player_id, created_at DESC)")
+
+def support_notice_email(acct, ticket_id, category, subject, message):
+    key=os.environ.get('BREVO_API_KEY','').strip()
+    sender=os.environ.get('RESET_EMAIL_FROM','').strip()
+    recipient=os.environ.get('SUPPORT_EMAIL_TO','').strip() or sender
+    if not key or not valid_email(sender) or not valid_email(recipient):
+        raise SupportError('Sèvis imèl sipò a pa disponib.')
+    payload={
+        'sender':{'name':'Flash Gomoku - Sipò','email':sender},
+        'to':[{'email':recipient}],
+        'subject':f'[Flash Sipò {ticket_id}] {subject}',
+        'textContent':f"Nouvo demann sipò Flash Gomoku\nReferans: {ticket_id}\nKategori: {SUPPORT_CATEGORIES[category]}\nJwè: {acct['username']} (ID {acct['player_id']})\nImèl kont: {acct['email']}\nSijè: {subject}\n\n{message}\n\nReponn jwè a pa imèl; pa mande modpas, kòd sekirite oswa enfòmasyon kat.",
+    }
+    if valid_email(acct['email']):
+        payload['replyTo']={'email':acct['email']}
+    req=urllib.request.Request('https://api.brevo.com/v3/smtp/email',data=json.dumps(payload).encode('utf-8'),
+        headers={'accept':'application/json','api-key':key,'content-type':'application/json'},method='POST')
+    with urllib.request.urlopen(req,timeout=15) as response:
+        if response.status not in (200,201,202):
+            raise RuntimeError('Support provider did not accept message')
+
+def support_list_sync(acct):
+    with support_connection() as conn, conn.cursor() as cur:
+        support_prepare(cur,acct)
+        cur.execute("""SELECT id,category,subject,message,email_status,created_at FROM flash_support_tickets
+            WHERE player_id=%s ORDER BY created_at DESC LIMIT 30""",(acct['player_id'],))
+        return [{'id':str(r[0]),'category':r[1],'subject':r[2],'message':r[3],
+                 'status':r[4],'created_at':r[5].isoformat()} for r in cur.fetchall()]
+
+def support_submit_sync(acct, data):
+    try:
+        ticket_id=str(uuid.UUID(str(data.get('request_id',''))))
+    except (ValueError,TypeError,AttributeError):
+        raise SupportError('Referans demann lan pa valid. Eseye ankò.')
+    category=data.get('category')
+    raw_subject=data.get('subject')
+    raw_message=data.get('message')
+    if not isinstance(category,str) or category not in SUPPORT_CATEGORIES:
+        raise SupportError('Chwazi kategori demann ou an.')
+    if not isinstance(raw_subject,str) or not isinstance(raw_message,str):
+        raise SupportError('Ranpli sijè ak mesaj la.')
+    subject=' '.join(raw_subject.split())
+    message=raw_message.strip()
+    if not 5<=len(subject)<=100 or not 15<=len(message)<=2000 or '\x00' in subject or '\x00' in message:
+        raise SupportError('Sijè a: 5–100 karaktè. Mesaj la: 15–2000 karaktè.')
+    if not os.environ.get('BREVO_API_KEY','').strip() or not os.environ.get('RESET_EMAIL_FROM','').strip():
+        raise SupportError('Sèvis imèl sipò a pa disponib kounye a.')
+    with support_connection() as conn, conn.cursor() as cur:
+        # support_prepare serializes reservations to protect the shared email quota.
+        support_prepare(cur,acct)
+        cur.execute("SELECT player_id,email_status FROM flash_support_tickets WHERE id=%s",(ticket_id,))
+        existing=cur.fetchone()
+        if existing:
+            if existing[0]!=acct['player_id']:
+                raise SupportError('Referans demann lan pa valid.')
+            return {'success':existing[1]=='sent','status':existing[1],'ticket_id':ticket_id,
+                    'message':'Demann sa a deja anrejistre. Gade istorik ou.'}
+        cur.execute("""SELECT COUNT(*),MAX(created_at) FROM flash_support_tickets
+            WHERE player_id=%s AND created_at>NOW()-INTERVAL '1 hour'""",(acct['player_id'],))
+        count,last=cur.fetchone()
+        if count>=3 or (last and (datetime.now(timezone.utc)-last).total_seconds()<60):
+            raise SupportError('Tann omwen 1 minit ant demann yo. Maksimòm 3 pa èdtan.')
+        cur.execute("SELECT COUNT(*) FROM flash_support_tickets WHERE created_at>NOW()-INTERVAL '24 hours'")
+        if cur.fetchone()[0]>=30:
+            raise SupportError('Sèvis sipò a resevwa twòp demann jodi a. Eseye ankò pita.')
+        cur.execute("""INSERT INTO flash_support_tickets(id,player_id,category,subject,message)
+            VALUES(%s,%s,%s,%s,%s)""",(ticket_id,acct['player_id'],category,subject,message))
+    # Do not hold the DB transaction open while making the network request.
+    try:
+        support_notice_email(acct,ticket_id,category,subject,message)
+        status='sent'
+    except Exception as exc:
+        print('Support email delivery not confirmed:',type(exc).__name__)
+        status='failed'
+    with support_connection() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE flash_support_tickets SET email_status=%s WHERE id=%s AND player_id=%s",
+                    (status,ticket_id,acct['player_id']))
+    return {'success':status=='sent','status':status,'ticket_id':ticket_id,
+            'message':'Demann ou an voye bay ekip sipò a. Repons lan ap vini pa imèl.' if status=='sent'
+                else 'Demann lan anrejistre, men voye imèl la pa konfime. Verifye istorik ou epi eseye ankò pita.'}
+
+async def support_request(ws, data):
+    acct=connected_accounts.get(ws)
+    event='support_submit_result' if data.get('type')=='support_submit' else 'support_history_result'
+    request_id=str(data.get('request_id',''))[:64]
+    response={'type':event,'request_id':request_id,'success':False}
+    if not acct or not acct.get('account_token'):
+        return await send(ws,{**response,'message':'Konekte sou kont Flash ou an avan.'})
+    try:
+        if event=='support_submit_result':
+            result=await asyncio.to_thread(support_submit_sync,dict(acct),data)
+        else:
+            result={'success':True,'tickets':await asyncio.to_thread(support_list_sync,dict(acct))}
+        await send(ws,{**response,**result})
+    except SupportError as exc:
+        await send(ws,{**response,'message':str(exc)})
+    except Exception as exc:
+        print('Customer support error:',type(exc).__name__)
+        await send(ws,{**response,'message':'Sèvis sipò a pa disponib. Tcheke istorik ou anvan ou eseye ankò.'})
+
 async def request_password_reset(ws,email):
     email=str(email or '').strip().lower()
     if not valid_email(email):
@@ -1463,6 +1590,7 @@ async def handler(ws):
                 elif t=='undo_response':await undo_response(ws,d.get('room'),bool(d.get('accepted',False)))
                 elif t=='register':await register(ws,d.get('username'),d.get('email'),d.get('password'),d.get('password_confirmation'))
                 elif t=='login':await login(ws,d.get('login'),d.get('password'))
+                elif t in ('support_submit','support_history'):await support_request(ws,d)
                 elif t=='password_reset_request':await request_password_reset(ws,d.get('email'))
                 elif t=='password_reset_confirm':await confirm_password_reset(ws,d.get('email'),d.get('code'),d.get('new_password'))
                 elif t=='leaderboard':await send_leaderboard(ws,d.get('period','all'))
