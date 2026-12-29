@@ -1468,15 +1468,44 @@ async def logout_session(ws, token):
     await remove_spec(ws)
     await send(ws,{'type':'logout_result','success':True})
 
+# Treat an account as busy across tabs, games and the pause between series rounds.
+invite_match_reservations=set()
+def player_in_match(player_id, ignore_reservation=False):
+    if player_id is None: return False
+    pid=str(player_id)
+    if not ignore_reservation and pid in invite_match_reservations: return True
+    now=time.monotonic()
+    for r in rooms.values():
+        players=r.get('players',{})
+        if len(players)<2 or not any(str(p.get('player_id'))==pid for p in players.values()): continue
+        in_progress=not r.get('game_over') or (
+            r.get('friendly_series',True) and not r.get('series_complete') and not r.get('abandonment'))
+        if not in_progress: continue
+        # Protect a match during reconnect, but do not lock accounts in abandoned stale rooms.
+        if any(p.get('connected') or (p.get('disconnected_at') is not None and
+                    now-p['disconnected_at']<=RECONNECT_GRACE_SECONDS) for p in players.values()):
+            return True
+    for r in ttt_rooms.values():
+        if r.get('status')=='playing' and any(str(p)==pid for p in r.get('ids',{}).values()):
+            return True
+    return False
+
+def invite_result_type(game_type):
+    return 'mopyon_invite_result' if game_type=='mopyon' else 'invite_result'
+
+def invite_busy_packet(game_type, target_id, target_name='', sender_busy=False):
+    msg="Ou deja ap jwe yon match. Tann li fini anvan ou voye oswa aksepte yon lòt demann." if sender_busy else (
+        (str(target_name).strip() or "Jwè sa a")+" deja ap jwe yon match. Li pa ka resevwa demann match kounye a.")
+    return {'type':invite_result_type(game_type),'success':False,
+            'code':'sender_busy' if sender_busy else 'player_busy','target_player_id':target_id,'message':msg}
+
 async def online_players(ws):
     me=connected_accounts.get(ws,{}).get('player_id')
     players={}
     for client,acct in list(connected_accounts.items()):
         pid=acct.get('player_id')
         if not pid or pid==me: continue
-        in_game=False
-        for r in rooms.values():
-            if any(p.get('player_id')==pid and not r.get('game_over') for p in r['players'].values()): in_game=True; break
+        in_game=player_in_match(pid)
         players[pid]={'player_id':pid,'username':acct.get('username','Joueur'),'avatar_url':acct.get('avatar_url') or avatar_url_for(pid),'in_game':in_game,**get_stats(pid)}
     await send(ws,{'type':'online_players','players':list(players.values())})
 
@@ -1492,6 +1521,8 @@ async def invite_player(ws, target_id, duration, size, series_limit=10, game_typ
     now=time.monotonic()
     for old_id,old_inv in list(invitations.items()):
         if now-old_inv.get('created',0)>INVITATION_TTL_SECONDS: invitations.pop(old_id,None)
+    if str(target_id)==str(acct.get('player_id')):
+        return await send(ws,{'type':invite_result_type(game_type),'success':False,'message':'Ou pa ka envite pwòp tèt ou.'})
     # Si menm kont lan gen plizyè koneksyon (plizyè onglet/navigatè),
     # voye envitasyon an bay dènye WebSocket ki konekte a, pa premye ansyen an.
     target_ws=None
@@ -1499,6 +1530,10 @@ async def invite_player(ws, target_id, duration, size, series_limit=10, game_typ
         if a.get('player_id')==target_id and client is not ws:
             target_ws=client
     if not target_ws: return await send(ws,{'type':'mopyon_invite_result' if game_type=='mopyon' else 'invite_result','success':False,'message':'Ce joueur n’est plus connecté.'})
+    if player_in_match(target_id):
+        return await send(ws,invite_busy_packet(game_type,target_id,connected_accounts[target_ws].get('username')))
+    if player_in_match(acct.get('player_id')):
+        return await send(ws,invite_busy_packet(game_type,target_id,sender_busy=True))
     iid=secrets.token_urlsafe(12)
     invitations[iid]={'from_ws':ws,'to_ws':target_ws,'from':acct,'to_id':target_id,'duration':duration_seconds,'size':size,'series_limit':series_limit,'game_type':('mopyon' if game_type=='mopyon' else 'gomoku'),'created':time.monotonic()}
     event_type='mopyon_game_invite' if game_type=='mopyon' else 'game_invite'
@@ -1506,9 +1541,11 @@ async def invite_player(ws, target_id, duration, size, series_limit=10, game_typ
     await send(ws,{'type':'mopyon_invite_result' if game_type=='mopyon' else 'invite_result','success':True,'message':'Invitation envoyée.'})
 
 async def invite_response(ws, invitation_id, accepted):
-    inv=invitations.pop(str(invitation_id or ''),None)
+    iid=str(invitation_id or '')
+    inv=invitations.get(iid)
     if not inv or inv.get('to_ws') is not ws:
         return await send(ws,{'type':'mopyon_invite_result' if inv and inv.get('game_type')=='mopyon' else 'invite_result','success':False,'message':'Invitation expirée ou invalide.'})
+    invitations.pop(iid,None)
     if time.monotonic()-inv.get('created',0)>INVITATION_TTL_SECONDS:
         event_type='mopyon_invite_result' if inv.get('game_type')=='mopyon' else 'invite_result'
         await send(inv.get('from_ws'),{'type':event_type,'success':False,'message':'Envitasyon an ekspire.'})
@@ -1520,18 +1557,45 @@ async def invite_response(ws, invitation_id, accepted):
         return await send(ws,{'type':event_type,'success':True,'message':'Invitation refusée.'})
     if inviter not in connected_accounts or invitee not in connected_accounts:
         return await send(ws,{'type':'mopyon_invite_result' if inv.get('game_type')=='mopyon' else 'invite_result','success':False,'message':'Un joueur s’est déconnecté.'})
-    # Aksepte yon envitasyon pandan yon lòt match ap fini ansyen match la kòm abandon.
-    for participant in (inviter, invitee):
-        previous_room=active_room_for(participant)
-        if previous_room:
-            await leave_match(participant, previous_room)
-        await remove_spec(participant)
-    c=code(); r=room_base(inv['size'],inv['duration'],inv.get('series_limit',10),inv.get('game_type','gomoku')); rooms[c]=r
-    p1=connected_accounts[inviter]; p2=connected_accounts[invitee]; t1=session(); t2=session()
-    r['players']={1:{'socket':inviter,'connected':True,'session_token':t1,'username':p1['username'],'player_id':p1['player_id']},2:{'socket':invitee,'connected':True,'session_token':t2,'username':p2['username'],'player_id':p2['player_id']}}
-    event_type='mopyon_direct_match' if inv.get('game_type')=='mopyon' else 'direct_match'
-    await send(inviter,{'type':event_type,'room':c,'player':1,'session_token':t1,'message':'🎮 Invitation acceptée !','game_type':inv.get('game_type','gomoku')}); await send(invitee,{'type':event_type,'room':c,'player':2,'session_token':t2,'message':'🎮 Invitation acceptée !','game_type':inv.get('game_type','gomoku')})
-    await broadcast(r)
+    game_type=inv.get('game_type','gomoku')
+    p1=connected_accounts[inviter]; p2=connected_accounts[invitee]
+    pid1=p1.get('player_id'); pid2=p2.get('player_id')
+    if pid1 is None or pid2 is None or str(pid1)==str(pid2) or str(pid2)!=str(inv.get('to_id')) or str(pid1)!=str(inv.get('from',{}).get('player_id')):
+        return await send(ws,{'type':invite_result_type(game_type),'success':False,'message':'Invitation expirée ou invalide.'})
+    async def reject_if_busy(ignore_reservation=False):
+        if player_in_match(pid2,ignore_reservation):
+            await send(inviter,invite_busy_packet(game_type,pid2,p2.get('username')))
+            await send(invitee,invite_busy_packet(game_type,pid2,sender_busy=True))
+            return True
+        if player_in_match(pid1,ignore_reservation):
+            await send(inviter,invite_busy_packet(game_type,pid2,sender_busy=True))
+            await send(invitee,invite_busy_packet(game_type,pid1,p1.get('username')))
+            return True
+        return False
+    # Recheck even for an older invitation: never force an ongoing match to end.
+    if await reject_if_busy(): return
+    reserved={str(pid1),str(pid2)}
+    invite_match_reservations.update(reserved)
+    try:
+        for participant in (inviter,invitee):
+            previous_room=active_room_for(participant)
+            if previous_room and len(rooms.get(previous_room,{}).get('players',{}))<2:
+                await leave_match(participant,previous_room)
+            await remove_spec(participant)
+        # Other game modes may have started while we awaited cleanup.
+        if await reject_if_busy(ignore_reservation=True): return
+        if connected_accounts.get(inviter)!=p1 or connected_accounts.get(invitee)!=p2:
+            return await send(invitee,{'type':invite_result_type(game_type),'success':False,'message':'Un joueur s’est déconnecté.'})
+        queue[:]=[x for x in queue if x is not inviter and x is not invitee]
+        queued_match_settings.pop(inviter,None); queued_match_settings.pop(invitee,None)
+        c=code(); r=room_base(inv['size'],inv['duration'],inv.get('series_limit',10),game_type); rooms[c]=r
+        t1=session(); t2=session()
+        r['players']={1:{'socket':inviter,'connected':True,'session_token':t1,'username':p1['username'],'player_id':pid1},2:{'socket':invitee,'connected':True,'session_token':t2,'username':p2['username'],'player_id':pid2}}
+        event_type='mopyon_direct_match' if game_type=='mopyon' else 'direct_match'
+        await send(inviter,{'type':event_type,'room':c,'player':1,'session_token':t1,'message':'🎮 Invitation acceptée !','game_type':game_type}); await send(invitee,{'type':event_type,'room':c,'player':2,'session_token':t2,'message':'🎮 Invitation acceptée !','game_type':game_type})
+        await broadcast(r)
+    finally:
+        invite_match_reservations.difference_update(reserved)
 
 async def leave_match(ws, c):
     c=str(c or '').upper().strip()
