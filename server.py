@@ -838,8 +838,21 @@ def update_timer(r):
             asyncio.create_task(finish_friendly_round(r))
         else:
             asyncio.create_task(record_result(r))
+def spectator_roster(r):
+    # Authenticated audience only; count a person once across tabs/reconnections.
+    # Expose public usernames, never email, internal ID, token or socket details.
+    by_account={}
+    for ws in tuple(r.get('spectators',())):
+        account=connected_accounts.get(ws)
+        if not account: continue
+        pid=account.get('player_id')
+        name=str(account.get('username') or '').strip()
+        if pid is not None and name:
+            by_account[str(pid)]=name
+    return sorted(by_account.values(),key=lambda name:(name.casefold(),name))
+
 async def state(r):
-    update_timer(r); return {'type':'state','board':r['board'],'board_size':r.get('board_size',BOARD_SIZE),'game_type':r.get('game_type','gomoku'),'turn':r['turn'],'starter':r['starter'],'black_time':r['black_time'],'red_time':r['red_time'],'game_over':r['game_over'],'winner':r['winner'],'draw':r['draw'],'abandonment':r['abandonment'],'black_score':r['black_score'],'red_score':r['red_score'],'game_number':r['game_number'],'friendly_series':bool(r.get('friendly_series',True)),'series_limit':int(r.get('series_limit',10)),'series_complete':bool(r.get('series_complete',False)),'series_winner':r.get('series_winner'),'last_move':r['last_move'],'last_move_was_win':r['last_move_was_win'],'winning_line':r['winning_line'],'rematch_request':r['rematch_request'],'undo_request':r.get('undo_request'),'players':{'1':pstate(r,1),'2':pstate(r,2)},'spectator_count':len(r['spectators']),'spectators_count':len(r['spectators']),'waiting':not (r['players'].get(1,{}).get('connected') and r['players'].get(2,{}).get('connected')),'stats':{'1':get_stats(r['players'].get(1,{}).get('player_id')),'2':get_stats(r['players'].get(2,{}).get('player_id'))},'chat':r.get('chat',[]),'reactions':r.get('reactions',[])[-12:] }
+    update_timer(r); viewers=spectator_roster(r); return {'type':'state','board':r['board'],'board_size':r.get('board_size',BOARD_SIZE),'game_type':r.get('game_type','gomoku'),'turn':r['turn'],'starter':r['starter'],'black_time':r['black_time'],'red_time':r['red_time'],'game_over':r['game_over'],'winner':r['winner'],'draw':r['draw'],'abandonment':r['abandonment'],'black_score':r['black_score'],'red_score':r['red_score'],'game_number':r['game_number'],'friendly_series':bool(r.get('friendly_series',True)),'series_limit':int(r.get('series_limit',10)),'series_complete':bool(r.get('series_complete',False)),'series_winner':r.get('series_winner'),'last_move':r['last_move'],'last_move_was_win':r['last_move_was_win'],'winning_line':r['winning_line'],'rematch_request':r['rematch_request'],'undo_request':r.get('undo_request'),'players':{'1':pstate(r,1),'2':pstate(r,2)},'spectator_count':len(viewers),'spectators_count':len(viewers),'spectator_names':viewers,'waiting':not (r['players'].get(1,{}).get('connected') and r['players'].get(2,{}).get('connected')),'stats':{'1':get_stats(r['players'].get(1,{}).get('player_id')),'2':get_stats(r['players'].get(2,{}).get('player_id'))},'chat':r.get('chat',[]),'reactions':r.get('reactions',[])[-12:] }
 async def broadcast(r):
     s=await state(r); s['room']=next((c for c,rr in rooms.items() if rr is r),None)
     for p in r['players'].values():
@@ -967,7 +980,7 @@ def live_match_data(game_type=None):
         if game_type and r.get('game_type','gomoku')!=game_type: continue
         between_rounds=r.get('friendly_series') and r.get('series_transition_pending') and not r.get('series_complete')
         if len(r['players'])==2 and (not r['game_over'] or between_rounds) and all(p.get('connected') for p in r['players'].values()):
-            out.append({'room':c,'player1':pstate(r,1)['username'],'player2':pstate(r,2)['username'],'spectator_count':len(r['spectators']),'game_over':r['game_over'],'game_type':r.get('game_type','gomoku'),'board_size':r.get('board_size',BOARD_SIZE)})
+            out.append({'room':c,'player1':pstate(r,1)['username'],'player2':pstate(r,2)['username'],'spectator_count':len(spectator_roster(r)),'game_over':r['game_over'],'game_type':r.get('game_type','gomoku'),'board_size':r.get('board_size',BOARD_SIZE)})
     return out
 
 async def live(ws):
@@ -1241,7 +1254,7 @@ async def rooms_list(ws):
         p1=pstate(r,1); p2=pstate(r,2)
         connected=sum(1 for p in r['players'].values() if p.get('connected'))
         if connected>0:
-            out.append({'room':c,'player1':p1['username'],'player2':p2['username'] if 2 in r['players'] else None,'players':connected,'spectator_count':len(r['spectators']),'game_over':r['game_over']})
+            out.append({'room':c,'player1':p1['username'],'player2':p2['username'] if 2 in r['players'] else None,'players':connected,'spectator_count':len(spectator_roster(r)),'game_over':r['game_over']})
     await send(ws,{'type':'rooms_list','rooms':out})
 async def reset(ws,c):
     c=str(c or '').upper().strip();
@@ -1359,6 +1372,7 @@ async def logout_session(ws, token):
             c=db.cursor(); c.execute('DELETE FROM account_sessions WHERE token_hash=%s',(token_hash(owned_token),)); c.close()
         except Exception as ex: print('Session logout error:',repr(ex))
     connected_accounts.pop(ws,None)
+    await remove_spec(ws)
     await send(ws,{'type':'logout_result','success':True})
 
 async def online_players(ws):
