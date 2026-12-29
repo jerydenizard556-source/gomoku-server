@@ -150,17 +150,21 @@ class Coordinator:
 
 class DefinitiveRejection(ParyajError): pass
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
 class TestWallet:
     def __init__(self, base, secret):
         # Prevent configuration of the production Wallet even by accident.
-        if base.rstrip('/')!='https://mr-jery-wallet-test.onrender.com' or len(secret)<32:
+        if base.rstrip('/')!='https://flash-paryaj-wallet-staging.onrender.com' or len(secret)<32:
             raise ParyajError('Wallet tès izole pa konfigire.')
         self.base,self.secret=base.rstrip('/'),secret
     def __call__(self, action, payload):
         if action not in ('hold','settle','balance','withdraw_quote','withdraw_confirm'): raise ParyajError('Invalid wallet action')
         req=urllib.request.Request(self.base+'/internal/paryaj/'+action,data=json.dumps(payload).encode(),headers={'Content-Type':'application/json','X-Paryaj-Secret':self.secret},method='POST')
         try:
-            with urllib.request.urlopen(req,timeout=10) as response:
+            with urllib.request.build_opener(NoRedirect()).open(req,timeout=20) as response:
                 return json.loads(response.read(8192))
         except urllib.error.HTTPError as exc:
             if action=='hold' and exc.code==409:
