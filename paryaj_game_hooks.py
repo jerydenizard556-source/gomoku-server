@@ -64,6 +64,10 @@ class Hooks:
             if not await asyncio.to_thread(self.game['support_age_confirmed_sync'],dict(acct)):
                 raise ParyajError('Konfime ou gen 18 an oswa plis nan kont ou.')
             pid=acct['player_id']
+            if kind=='paryaj_balance':
+                answer=await asyncio.to_thread(self.coordinator.wallet,'balance',{'player_id':str(pid)})
+                if answer.get('player_id')!=str(pid):raise ParyajError('Kont Wallet la pa koresponn.')
+                return await self.send(ws,'paryaj_balance_result',balances=answer['balances'])
             if kind=='paryaj_history':
                 rows=await asyncio.to_thread(self.coordinator.history,pid)
                 return await self.send(ws,'paryaj_history_result',records=rows)
