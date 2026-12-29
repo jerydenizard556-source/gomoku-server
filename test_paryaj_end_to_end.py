@@ -5,9 +5,12 @@ import unittest
 import sqlite3
 from decimal import Decimal
 from paryaj_game import Coordinator, settings
-from paryaj_ledger import ParyajLedger
 from test_paryaj_game import Connection
-from test_paryaj_ledger import Session
+try:
+    from paryaj_ledger import ParyajLedger
+    from test_paryaj_ledger import Session
+except ImportError as exc:
+    raise unittest.SkipTest('Add the Wallet feature checkout to PYTHONPATH to run cross-repository tests') from exc
 
 class EndToEnd(unittest.TestCase):
     def setUp(self):
