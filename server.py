@@ -1087,18 +1087,18 @@ async def camera_join(ws, c):
     for player_no,player in r['players'].items():
         other=player.get('socket')
         if other is not None and other is not ws:
-            peers.append({'peer_id':str(id(other)),'make_offer':True if is_spec else id(ws)<id(other),'player_number':player_no,'username':player.get('username',f'Joueur {player_no}')})
+            peers.append({'peer_id':str(id(other)),'make_offer':True if is_spec else id(ws)<id(other),'peer_role':'player','player_number':player_no,'username':player.get('username',f'Joueur {player_no}')})
     if not is_spec:
         for other in list(r['spectators']):
-            if other is not ws: peers.append({'peer_id':str(id(other)),'make_offer':False})
-    await send(ws,{'type':'camera_peer_list','room':c,'peers':peers,'ice_servers':get_rtc_ice_servers()})
+            if other is not ws: peers.append({'peer_id':str(id(other)),'make_offer':False,'peer_role':'spectator','player_number':0})
+    await send(ws,{'type':'camera_peer_list','room':c,'peers':peers,'self_player_number':n or 0,'self_username':r['players'][n].get('username',f'Joueur {n}') if n else '', 'ice_servers':get_rtc_ice_servers()})
     if not is_spec:
         for player in r['players'].values():
             other=player.get('socket')
             if other is not None and other is not ws:
-                await send(other,{'type':'camera_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':id(other)<id(ws),'ice_servers':get_rtc_ice_servers()})
+                await send(other,{'type':'camera_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':id(other)<id(ws),'peer_role':'player','player_number':n,'username':r['players'][n].get('username',f'Joueur {n}'),'ice_servers':get_rtc_ice_servers()})
         for other in list(r['spectators']):
-            if other is not ws: await send(other,{'type':'camera_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':True,'player_number':n,'username':r['players'][n].get('username',f'Joueur {n}'),'ice_servers':get_rtc_ice_servers()})
+            if other is not ws: await send(other,{'type':'camera_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':True,'peer_role':'player','player_number':n,'username':r['players'][n].get('username',f'Joueur {n}'),'ice_servers':get_rtc_ice_servers()})
 
 async def camera_leave(ws, c):
     c=str(c or '').upper().strip()
@@ -1157,7 +1157,7 @@ async def camera_signal(ws, c, to, signal_type, payload):
     if not targets: return
     safe_payload=payload if isinstance(payload,dict) else {}
     if len(json.dumps(safe_payload))>12000: return
-    await send(targets[0],{'type':'camera_signal','room':c,'from_id':str(id(ws)),'signal_type':signal_type,'payload':safe_payload})
+    await send(targets[0],{'type':'camera_signal','room':c,'from_id':str(id(ws)),'peer_role':'spectator' if is_spec else 'player','player_number':n or 0,'username':r['players'][n].get('username',f'Joueur {n}') if n else '', 'signal_type':signal_type,'payload':safe_payload})
 
 async def voice_join(ws, c):
     c=str(c or '').upper().strip()
