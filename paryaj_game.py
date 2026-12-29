@@ -157,7 +157,7 @@ class TestWallet:
             raise ParyajError('Wallet tès izole pa konfigire.')
         self.base,self.secret=base.rstrip('/'),secret
     def __call__(self, action, payload):
-        if action not in ('hold','settle'): raise ParyajError('Invalid wallet action')
+        if action not in ('hold','settle','balance'): raise ParyajError('Invalid wallet action')
         req=urllib.request.Request(self.base+'/internal/paryaj/'+action,data=json.dumps(payload).encode(),headers={'Content-Type':'application/json','X-Paryaj-Secret':self.secret},method='POST')
         try:
             with urllib.request.urlopen(req,timeout=10) as response:
