@@ -68,6 +68,15 @@ class Hooks:
                 answer=await asyncio.to_thread(self.coordinator.wallet,'balance',{'player_id':str(pid)})
                 if answer.get('player_id')!=str(pid):raise ParyajError('Kont Wallet la pa koresponn.')
                 return await self.send(ws,'paryaj_balance_result',balances=answer['balances'])
+            if kind=='paryaj_withdraw_quote':
+                answer=await asyncio.to_thread(self.coordinator.wallet,'withdraw_quote',{'player_id':str(pid),'network':data.get('network'),'amount':data.get('amount')})
+                if answer.get('test_only') is not True:raise ParyajError('Sèvis retrè tès la pa disponib.')
+                return await self.send(ws,'paryaj_withdraw_quote_result',quote=answer)
+            if kind=='paryaj_withdraw_confirm':
+                if data.get('accepted') is not True:raise ParyajError('Konfime frè ak montan retrè a.')
+                answer=await asyncio.to_thread(self.coordinator.wallet,'withdraw_confirm',{'player_id':str(pid),'withdrawal_id':data.get('withdrawal_id')})
+                if answer.get('test_only') is not True:raise ParyajError('Sèvis retrè tès la pa disponib.')
+                return await self.send(ws,'paryaj_withdraw_confirm_result',withdrawal=answer)
             if kind=='paryaj_history':
                 rows=await asyncio.to_thread(self.coordinator.history,pid)
                 return await self.send(ws,'paryaj_history_result',records=rows)
