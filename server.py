@@ -5,6 +5,8 @@ import websockets, psycopg, boto3
 from botocore.config import Config
 import tournament_extension as tournament
 import championship_extension as championship
+from paryaj_game_hooks import Hooks as ParyajHooks
+paryaj_hooks = ParyajHooks(globals())
 from websockets.http11 import Headers, Response
 def get_rtc_ice_servers():
     servers=[{'urls':'stun:stun.l.google.com:19302'},{'urls':'stun:stun1.l.google.com:19302'}]
@@ -646,7 +648,7 @@ def find(r,ws):
 
 def active_room_for(ws):
     for room_code, room in rooms.items():
-        if find(room, ws) is not None and not room.get('game_over'):
+        if find(room, ws) is not None and (not room.get('game_over') or (room.get('paryaj_id') and not room.get('series_complete'))):
             return room_code
     return None
 
@@ -682,6 +684,11 @@ def calculate_elo_changes(player_a_rating, player_b_rating, winner):
 
 
 async def record_result(r):
+    # Isolated simulated paryaj results never affect ELO or real account stats.
+    if r.get('paryaj_id'):
+        if r.get('_paryaj_review'): await paryaj_hooks.mark_review(r)
+        else: await paryaj_hooks.finish(r)
+        return
     if r.get('stats_recorded') or not r.get('game_over'): return
     # Friendly Gomoku/Mopyon series must affect ELO once, after the full series ends.
     if r.get('friendly_series', True) and not r.get('series_complete', False): return
@@ -821,6 +828,8 @@ def winline(b,rr,cc,p,target=5):
         if len(line)>=target:return line
     return None
 def update_timer(r):
+    if r.get('paryaj_id') and not all(r.get('players',{}).get(n,{}).get('connected') for n in (1,2)):
+        r['last_timer_update']=time.monotonic(); return
     if r['game_over'] or r['rematch_request'] is not None: r['last_timer_update']=time.monotonic(); return
     now=time.monotonic(); d=max(0,now-r['last_timer_update']);r['last_timer_update']=now
     k='black_time' if r['turn']==1 else 'red_time';r[k]=max(0,r[k]-d)
@@ -847,7 +856,7 @@ async def broadcast_timer(r):
 
 async def finish_friendly_round(r):
     """Advance friendly matches automatically through ten rounds."""
-    if not r.get('friendly_series', True) or not r.get('game_over') or r.get('series_transition_pending'):
+    if not r.get('friendly_series', True) or not r.get('game_over') or r.get('series_transition_pending') or (r.get('paryaj_id') and r.get('series_complete')):
         return
     r['series_transition_pending'] = True
     room_code = next((key for key, value in rooms.items() if value is r), None)
@@ -858,7 +867,7 @@ async def finish_friendly_round(r):
         if room_code:
             await broadcast(r)
         await asyncio.sleep(2)
-        if not r.get('game_over') or int(r.get('game_number', 1)) != round_no:
+        if not r.get('game_over') or int(r.get('game_number', 1)) != round_no or (r.get('paryaj_id') and r.get('series_complete')):
             r['series_transition_pending'] = False
             return
         r['starter'] = 2 if r.get('starter', 1) == 1 else 1
@@ -958,6 +967,8 @@ async def reconnect(ws,c,n,t):
     except:return
     if c not in rooms or n not in rooms[c]['players'] or rooms[c]['players'][n].get('session_token')!=t:return await send(ws,{'type':'error','message':'Session token invalid.'})
     r=rooms[c];remove_spec(ws)
+    if r.get('paryaj_id') and connected_accounts.get(ws,{}).get('player_id')!=r['players'][n].get('player_id'):
+        return await send(ws,{'type':'error','message':'Kont paryaj la pa koresponn.'})
     # If the same player reconnects from a new socket, invalidate the old socket's room membership.
     old_socket=r['players'][n].get('socket')
     if old_socket is not None and old_socket is not ws:
@@ -1019,6 +1030,7 @@ async def rematch_req(ws,c):
     c=str(c or '').upper().strip();
     if c not in rooms:return
     r=rooms[c];n=find(r,ws)
+    if r.get('paryaj_id'): return await send(ws,{'type':'paryaj_error','message':'Yon paryaj mande yon nouvo akò; aksyon sa pa disponib.'})
     if n is None or not r['game_over'] or r['rematch_request'] is not None:return
     if r.get('friendly_series', True) and not r.get('series_complete', False): return
     # Both players may request a rematch once the full series is complete.
@@ -1027,6 +1039,7 @@ async def rematch_resp(ws,c,accepted):
     c=str(c or '').upper().strip();
     if c not in rooms:return
     r=rooms[c];n=find(r,ws);q=r['rematch_request']
+    if r.get('paryaj_id'): return await send(ws,{'type':'paryaj_error','message':'Yon paryaj mande yon nouvo akò; aksyon sa pa disponib.'})
     if n is None or q is None or n==q:return
     if accepted:
         r['starter']=2 if r['starter']==1 else 1;r['turn']=r['starter'];r['game_number']=1 if r.get('friendly_series',True) else r['game_number']+1;r['black_score']=0 if r.get('friendly_series',True) else r['black_score'];r['red_score']=0 if r.get('friendly_series',True) else r['red_score'];r['series_complete']=False;r['series_winner']=None;r['series_transition_pending']=False;r['board']=[[0]*r.get('board_size',BOARD_SIZE) for _ in range(r.get('board_size',BOARD_SIZE))];r['black_time']=r.get('duration',START_TIME);r['red_time']=r.get('duration',START_TIME);r['move_history']=[];r['undo_request']=None;r['game_over']=False;r['winner']=0;r['draw']=False;r['abandonment']=False;r['last_move']=None;r['last_move_was_win']=False;r['winning_line']=None
@@ -1205,6 +1218,7 @@ async def reset(ws,c):
     c=str(c or '').upper().strip();
     if c not in rooms:return
     r=rooms[c];n=find(r,ws)
+    if r.get('paryaj_id'): return await send(ws,{'type':'paryaj_error','message':'Yon paryaj mande yon nouvo akò; aksyon sa pa disponib.'})
     if n is None or not r['game_over']:return
     if r.get('friendly_series',True) and not r.get('series_complete',False): return
     r['starter']=2 if r['starter']==1 else 1;r['turn']=r['starter'];r['game_number']=1 if r.get('friendly_series',True) else r['game_number']+1;r['black_score']=0 if r.get('friendly_series',True) else r['black_score'];r['red_score']=0 if r.get('friendly_series',True) else r['red_score'];r['series_complete']=False;r['series_winner']=None;r['series_transition_pending']=False;r['board']=[[0]*r.get('board_size',BOARD_SIZE) for _ in range(r.get('board_size',BOARD_SIZE))];r['black_time']=r.get('duration',START_TIME);r['red_time']=r.get('duration',START_TIME);r['move_history']=[];r['undo_request']=None;r['game_over']=False;r['winner']=0;r['draw']=False;r['abandonment']=False;r['last_move']=None;r['last_move_was_win']=False;r['winning_line']=None;r['rematch_request']=None;r['undo_request']=None;r['stats_recorded']=False;r.pop('result_id',None);r['chat']=[];r['reactions']=[];await broadcast(r)
@@ -1212,7 +1226,7 @@ async def abandon_if_disconnected(room_code, player_number, marker):
     """Only forfeit after a reconnect grace period, not on a brief network drop."""
     await asyncio.sleep(RECONNECT_GRACE_SECONDS)
     r=rooms.get(room_code)
-    if not r or r.get('game_over'):
+    if not r or (r.get('game_over') and (not r.get('paryaj_id') or r.get('series_complete'))):
         return
     p=r.get('players',{}).get(player_number,{})
     if p.get('connected') or p.get('disconnect_marker') != marker or p.get('socket') is not None:
@@ -1221,6 +1235,9 @@ async def abandon_if_disconnected(room_code, player_number, marker):
         return
     other=2 if player_number==1 else 1
     if not r.get('players',{}).get(other,{}).get('connected'):
+        if r.get('paryaj_id'):
+            r['game_over']=True; r['series_complete']=True; r['abandonment']=True; r['winner']=0; r['series_winner']=None; r['draw']=False; r['_paryaj_review']=True
+            await record_result(r); await broadcast(r)
         return
     r['game_over']=True; r['winner']=other; r['draw']=False; r['abandonment']=True
     r['winning_line']=None; r['rematch_request']=None; r['undo_request']=None
@@ -1258,7 +1275,7 @@ async def disconnect(ws):
         marker=secrets.token_urlsafe(12)
         p['disconnected_at']=time.monotonic(); p['disconnect_marker']=marker
         await broadcast(r)
-        if not r.get('game_over') and len(r.get('players',{}))==2:
+        if (not r.get('game_over') or (r.get('paryaj_id') and not r.get('series_complete'))) and len(r.get('players',{}))==2:
             if r.get('tournament_match_id'):
                 other=2 if n==1 else 1
                 if r.get('players',{}).get(other,{}).get('connected'):
@@ -1278,6 +1295,8 @@ async def timer_loop():
     while True:
         await asyncio.sleep(1)
         for r in list(rooms.values()):
+            if r.get('paryaj_id') and r.get('series_complete') and not r.get('_paryaj_queued'):
+                await record_result(r)
             if r['game_over'] or r['rematch_request'] is not None:continue
             b,red=r['black_time'],r['red_time'];update_timer(r)
             if r.get('game_over'):
@@ -1370,6 +1389,8 @@ async def invite_response(ws, invitation_id, accepted):
         return await send(ws,{'type':event_type,'success':True,'message':'Invitation refusée.'})
     if inviter not in connected_accounts or invitee not in connected_accounts:
         return await send(ws,{'type':'mopyon_invite_result' if inv.get('game_type')=='mopyon' else 'invite_result','success':False,'message':'Un joueur s’est déconnecté.'})
+    if paryaj_hooks.wager_room(inviter) or paryaj_hooks.wager_room(invitee) or any(connected_accounts.get(p,{}).get('player_id') in paryaj_hooks.busy for p in (inviter,invitee)):
+        return await send(ws,{'type':'invite_result','success':False,'message':'Gen yon paryaj k ap fèt.'})
     # Aksepte yon envitasyon pandan yon lòt match ap fini ansyen match la kòm abandon.
     for participant in (inviter, invitee):
         previous_room=active_room_for(participant)
@@ -1388,6 +1409,15 @@ async def leave_match(ws, c):
     if c not in rooms: return await send(ws,{'type':'leave_match_result','success':True})
     r=rooms[c]; n=find(r,ws)
     if n is None: return await send(ws,{'type':'leave_match_result','success':True,'room':c})
+    if r.get('paryaj_id') and not r.get('series_complete'):
+        other=2 if n==1 else 1
+        r['game_over']=True; r['series_complete']=True; r['abandonment']=True; r['draw']=False; r['winning_line']=None
+        if r['players'].get(other,{}).get('connected'):
+            r['winner']=other; r['series_winner']=other
+        else:
+            r['winner']=0; r['series_winner']=None; r['_paryaj_review']=True
+        await record_result(r); await broadcast(r)
+        return await send(ws,{'type':'leave_match_result','success':True,'room':c})
     if not r.get('game_over'):
         other=2 if n==1 else 1
         opponent=r.get('players',{}).get(other,{})
@@ -1408,6 +1438,7 @@ async def undo_request(ws, c):
     c=str(c or '').upper().strip()
     if c not in rooms: return
     r=rooms[c]; n=find(r,ws)
+    if r.get('paryaj_id'): return await send(ws,{'type':'paryaj_error','message':'Yon paryaj mande yon nouvo akò; aksyon sa pa disponib.'})
     if n is None or r['game_over'] or r.get('undo_request') is not None or not r.get('last_move') or int(r['last_move'].get('player',0))!=n:
         return await send(ws,{'type':'error','message':'Ou pa ka mande rejwe kounye a.'})
     r['undo_request']=n; await broadcast(r)
@@ -1416,6 +1447,7 @@ async def undo_response(ws, c, accepted):
     c=str(c or '').upper().strip()
     if c not in rooms: return
     r=rooms[c]; n=find(r,ws); requester=r.get('undo_request')
+    if r.get('paryaj_id'): return await send(ws,{'type':'paryaj_error','message':'Yon paryaj mande yon nouvo akò; aksyon sa pa disponib.'})
     if n is None or requester is None or n==requester: return
     if accepted and r.get('move_history'):
         old=r['move_history'].pop(); r['board']=old['board']; r['turn']=old['turn']; r['last_move']=old['last_move']; r['last_move_was_win']=old['last_move_was_win']; r['winning_line']=old['winning_line']; r['game_over']=old['game_over']; r['winner']=old['winner']; r['draw']=old['draw']; r['stats_recorded']=False
@@ -1538,6 +1570,10 @@ async def handler(ws):
                 if t not in ('register','login','restore_session','logout_session','password_reset_request','password_reset_confirm') and ws not in connected_accounts:
                     await send(ws,{'type':'error','message':'Konekte ak yon kont 18+ pou itilize sèvis sa a.'})
                     continue
+                if isinstance(t,str) and t.startswith('paryaj_'):
+                    await paryaj_hooks.event(ws,d); continue
+                if (connected_accounts.get(ws,{}).get('player_id') in paryaj_hooks.busy or paryaj_hooks.wager_room(ws)) and t in ('create','join','find_match','mopyon_find_match','invite_player','invite_response','ttt_create','ttt_join','tournament_join_match','championship_join_match'):
+                    await send(ws,{'type':'paryaj_error','message':'Fini paryaj la anvan ou kòmanse yon lòt match.'}); continue
                 # Championship events are isolated from the existing tournament system.
                 if t=='championship_list':
                     try:
@@ -1935,6 +1971,7 @@ def health_response(connection, request):
     return None
 
 async def main():
+    await paryaj_hooks.start()
     print(f'Serveur Gomoku lance sou {HOST}:{PORT}')
     asyncio.create_task(timer_loop())
     async with websockets.serve(
