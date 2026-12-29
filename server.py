@@ -628,11 +628,18 @@ def code():
         x=''.join(secrets.choice(string.ascii_uppercase+string.digits) for _ in range(6))
         if x not in rooms:return x
 def board(): return [[0]*BOARD_SIZE for _ in range(BOARD_SIZE)]
+def match_duration_seconds(minutes, default_minutes=10):
+    # Keep the existing minute settings, with one new half-minute option.
+    value=float(default_minutes if minutes is None or minutes=='' else minutes)
+    if not math.isfinite(value): raise ValueError('duration_minutes')
+    if value==0.5: return 30
+    return max(1,min(30,int(value)))*60
+
 def room_base(size=BOARD_SIZE,duration=START_TIME,series_limit=10,game_type='gomoku'):
     try: series_limit=int(series_limit)
     except (TypeError,ValueError): series_limit=10
     if series_limit not in (2,4,6,8,10): series_limit=10
-    return {'board':[[0]*size for _ in range(size)],'board_size':size,'game_type':('mopyon' if game_type=='mopyon' else 'gomoku'),'win_target':3 if game_type=='mopyon' else 5,'duration':duration,'players':{},'spectators':set(),'turn':1,'starter':1,'black_time':duration,'red_time':duration,'last_timer_update':time.monotonic(),'game_over':False,'winner':0,'draw':False,'abandonment':False,'black_score':0,'red_score':0,'game_number':1,'friendly_series':True,'series_limit':series_limit,'series_complete':False,'series_winner':None,'series_transition_pending':False,'last_move':None,'last_move_was_win':False,'winning_line':None,'rematch_request':None,'undo_request':None,'move_history':[],'chat':[],'reactions':[],'stats_recorded':False}
+    return {'board':[[0]*size for _ in range(size)],'board_size':size,'game_type':('mopyon' if game_type=='mopyon' else 'gomoku'),'win_target':3 if game_type=='mopyon' else 5,'duration':duration,'players':{},'spectators':set(),'turn':1,'starter':1,'black_time':duration,'red_time':duration,'clock_started':False,'last_timer_update':time.monotonic(),'game_over':False,'winner':0,'draw':False,'abandonment':False,'black_score':0,'red_score':0,'game_number':1,'friendly_series':True,'series_limit':series_limit,'series_complete':False,'series_winner':None,'series_transition_pending':False,'last_move':None,'last_move_was_win':False,'winning_line':None,'rematch_request':None,'undo_request':None,'move_history':[],'chat':[],'reactions':[],'stats_recorded':False}
 def new_room():
     c=code(); rooms[c]=room_base(); return c
 def session(): return secrets.token_urlsafe(32)
@@ -828,7 +835,7 @@ def winline(b,rr,cc,p,target=5):
         if len(line)>=target:return line
     return None
 def update_timer(r):
-    if r['game_over'] or r['rematch_request'] is not None: r['last_timer_update']=time.monotonic(); return
+    if not r.get('clock_started',False) or r['game_over'] or r['rematch_request'] is not None: r['last_timer_update']=time.monotonic(); return
     now=time.monotonic(); d=max(0,now-r['last_timer_update']);r['last_timer_update']=now
     k='black_time' if r['turn']==1 else 'red_time';r[k]=max(0,r[k]-d)
     if r[k]<=0:
@@ -852,7 +859,7 @@ def spectator_roster(r):
     return sorted(by_account.values(),key=lambda name:(name.casefold(),name))
 
 async def state(r):
-    update_timer(r); viewers=spectator_roster(r); return {'type':'state','board':r['board'],'board_size':r.get('board_size',BOARD_SIZE),'game_type':r.get('game_type','gomoku'),'turn':r['turn'],'starter':r['starter'],'black_time':r['black_time'],'red_time':r['red_time'],'game_over':r['game_over'],'winner':r['winner'],'draw':r['draw'],'abandonment':r['abandonment'],'black_score':r['black_score'],'red_score':r['red_score'],'game_number':r['game_number'],'friendly_series':bool(r.get('friendly_series',True)),'series_limit':int(r.get('series_limit',10)),'series_complete':bool(r.get('series_complete',False)),'series_winner':r.get('series_winner'),'last_move':r['last_move'],'last_move_was_win':r['last_move_was_win'],'winning_line':r['winning_line'],'rematch_request':r['rematch_request'],'undo_request':r.get('undo_request'),'players':{'1':pstate(r,1),'2':pstate(r,2)},'spectator_count':len(viewers),'spectators_count':len(viewers),'spectator_names':viewers,'waiting':not (r['players'].get(1,{}).get('connected') and r['players'].get(2,{}).get('connected')),'stats':{'1':get_stats(r['players'].get(1,{}).get('player_id')),'2':get_stats(r['players'].get(2,{}).get('player_id'))},'chat':r.get('chat',[]),'reactions':r.get('reactions',[])[-12:] }
+    update_timer(r); viewers=spectator_roster(r); return {'type':'state','board':r['board'],'board_size':r.get('board_size',BOARD_SIZE),'game_type':r.get('game_type','gomoku'),'turn':r['turn'],'starter':r['starter'],'black_time':r['black_time'],'red_time':r['red_time'],'clock_started':bool(r.get('clock_started')),'game_over':r['game_over'],'winner':r['winner'],'draw':r['draw'],'abandonment':r['abandonment'],'black_score':r['black_score'],'red_score':r['red_score'],'game_number':r['game_number'],'friendly_series':bool(r.get('friendly_series',True)),'series_limit':int(r.get('series_limit',10)),'series_complete':bool(r.get('series_complete',False)),'series_winner':r.get('series_winner'),'last_move':r['last_move'],'last_move_was_win':r['last_move_was_win'],'winning_line':r['winning_line'],'rematch_request':r['rematch_request'],'undo_request':r.get('undo_request'),'players':{'1':pstate(r,1),'2':pstate(r,2)},'spectator_count':len(viewers),'spectators_count':len(viewers),'spectator_names':viewers,'waiting':not (r['players'].get(1,{}).get('connected') and r['players'].get(2,{}).get('connected')),'stats':{'1':get_stats(r['players'].get(1,{}).get('player_id')),'2':get_stats(r['players'].get(2,{}).get('player_id'))},'chat':r.get('chat',[]),'reactions':r.get('reactions',[])[-12:] }
 async def broadcast(r):
     s=await state(r); s['room']=next((c for c,rr in rooms.items() if rr is r),None)
     for p in r['players'].values():
@@ -860,7 +867,7 @@ async def broadcast(r):
     for ws in list(r['spectators']): await send(ws,s)
 
 async def broadcast_timer(r):
-    message={'type':'timer_update','room':next((c for c,rr in rooms.items() if rr is r),None),'black_time':r['black_time'],'red_time':r['red_time']}
+    message={'type':'timer_update','room':next((c for c,rr in rooms.items() if rr is r),None),'black_time':r['black_time'],'red_time':r['red_time'],'clock_started':bool(r.get('clock_started')),'game_number':r['game_number']}
     targets=[p.get('socket') for p in r['players'].values() if p.get('socket') is not None]
     targets.extend(list(r['spectators']))
     for ws in targets: await send(ws,message)
@@ -887,6 +894,7 @@ async def finish_friendly_round(r):
         r['board'] = [[0] * r.get('board_size', BOARD_SIZE) for _ in range(r.get('board_size', BOARD_SIZE))]
         r['black_time'] = r.get('duration', START_TIME)
         r['red_time'] = r.get('duration', START_TIME)
+        r['clock_started'] = False
         r['move_history'] = []
         r['undo_request'] = None
         r['game_over'] = False
@@ -919,7 +927,7 @@ async def create(ws, size=BOARD_SIZE, duration=START_TIME, series_limit=10):
     existing=active_room_for(ws)
     if existing: return await send(ws,{'type':'error','message':'Ou deja nan yon match. Kite oswa fini match sa anvan.'})
     await remove_spec(ws)
-    c=code();rooms[c]=room_base(max(13,min(20,int(size or BOARD_SIZE))),max(60,min(1800,int(duration or START_TIME))),series_limit);r=rooms[c];t=session();r['players'][1]={'socket':ws,'connected':True,'session_token':t,'username':username(ws,'Joueur 1'),'player_id':connected_accounts.get(ws,{}).get('player_id')};await send(ws,{'type':'created','room':c,'player':1,'session_token':t,'username':r['players'][1]['username']});await broadcast(r)
+    c=code();rooms[c]=room_base(max(13,min(20,int(size or BOARD_SIZE))),max(30,min(1800,int(duration or START_TIME))),series_limit);r=rooms[c];t=session();r['players'][1]={'socket':ws,'connected':True,'session_token':t,'username':username(ws,'Joueur 1'),'player_id':connected_accounts.get(ws,{}).get('player_id')};await send(ws,{'type':'created','room':c,'player':1,'session_token':t,'username':r['players'][1]['username']});await broadcast(r)
 async def join(ws,c):
     existing=active_room_for(ws)
     if existing: return await send(ws,{'type':'error','message':'Ou deja nan yon match. Kite oswa fini match sa anvan.'})
@@ -934,7 +942,7 @@ async def find_match(ws, duration_minutes=10, size=BOARD_SIZE, series_limit=10, 
     existing=active_room_for(ws)
     if existing: return await send(ws,{'type':'error','message':'Ou deja nan yon match.'})
     try:
-        duration=max(60,min(1800,int(duration_minutes or 10)*60))
+        duration=match_duration_seconds(duration_minutes)
         board_size=(3 if game_type=='mopyon' else max(13,min(20,int(size or BOARD_SIZE))))
         series_limit=int(series_limit)
         if series_limit not in (2,4,6,8,10): series_limit=10
@@ -1034,10 +1042,15 @@ async def move(ws,c,rr,cc):
     except:return
     size=len(r['board'])
     if not(0<=rr<size and 0<=cc<size) or r['board'][rr][cc]:return
+    if not r.get('clock_started') and not all(r['players'].get(i,{}).get('connected') for i in (1,2)):
+        return await send(ws,{'type':'error','message':'Tann toude jwè yo konekte anvan premye kou a.'})
     update_timer(r)
     if r['game_over']:return await broadcast(r)
     r['move_history'].append({'board':[row[:] for row in r['board']],'turn':r['turn'],'last_move':r['last_move'],'last_move_was_win':r['last_move_was_win'],'winning_line':r['winning_line'],'game_over':r['game_over'],'winner':r['winner'],'draw':r['draw']})
     r['board'][rr][cc]=n;r['last_move']={'row':rr,'col':cc,'player':n};r['last_move_was_win']=False;r['winning_line']=None
+    if not r.get('clock_started'):
+        r['clock_started']=True
+        r['last_timer_update']=time.monotonic()
     wl=winline(r['board'],rr,cc,n,r.get('win_target',5))
     if wl:r['game_over']=True;r['winner']=n;r['winning_line']=[{'row':a,'col':b} for a,b in wl];r['last_move_was_win']=True;r['black_score']+=n==1;r['red_score']+=n==2
     elif all(all(x for x in row) for row in r['board']):r['game_over']=True;r['draw']=True;r['winner']=0
@@ -1064,7 +1077,7 @@ async def rematch_resp(ws,c,accepted):
     r=rooms[c];n=find(r,ws);q=r['rematch_request']
     if n is None or q is None or n==q:return
     if accepted:
-        r['starter']=2 if r['starter']==1 else 1;r['turn']=r['starter'];r['game_number']=1 if r.get('friendly_series',True) else r['game_number']+1;r['black_score']=0 if r.get('friendly_series',True) else r['black_score'];r['red_score']=0 if r.get('friendly_series',True) else r['red_score'];r['series_complete']=False;r['series_winner']=None;r['series_transition_pending']=False;r['board']=[[0]*r.get('board_size',BOARD_SIZE) for _ in range(r.get('board_size',BOARD_SIZE))];r['black_time']=r.get('duration',START_TIME);r['red_time']=r.get('duration',START_TIME);r['move_history']=[];r['undo_request']=None;r['game_over']=False;r['winner']=0;r['draw']=False;r['abandonment']=False;r['last_move']=None;r['last_move_was_win']=False;r['winning_line']=None
+        r['starter']=2 if r['starter']==1 else 1;r['turn']=r['starter'];r['game_number']=1 if r.get('friendly_series',True) else r['game_number']+1;r['black_score']=0 if r.get('friendly_series',True) else r['black_score'];r['red_score']=0 if r.get('friendly_series',True) else r['red_score'];r['series_complete']=False;r['series_winner']=None;r['series_transition_pending']=False;r['board']=[[0]*r.get('board_size',BOARD_SIZE) for _ in range(r.get('board_size',BOARD_SIZE))];r['black_time']=r.get('duration',START_TIME);r['red_time']=r.get('duration',START_TIME);r['clock_started']=False;r['last_timer_update']=time.monotonic();r['move_history']=[];r['undo_request']=None;r['game_over']=False;r['winner']=0;r['draw']=False;r['abandonment']=False;r['last_move']=None;r['last_move_was_win']=False;r['winning_line']=None
     r['rematch_request']=None;r['undo_request']=None;r['stats_recorded']=False;r.pop('result_id',None);r['chat']=[];r['reactions']=[];r['last_timer_update']=time.monotonic();await broadcast(r)
 async def room_reaction(ws,c,emoji):
     c=str(c or '').upper().strip()
@@ -1262,7 +1275,7 @@ async def reset(ws,c):
     r=rooms[c];n=find(r,ws)
     if n is None or not r['game_over']:return
     if r.get('friendly_series',True) and not r.get('series_complete',False): return
-    r['starter']=2 if r['starter']==1 else 1;r['turn']=r['starter'];r['game_number']=1 if r.get('friendly_series',True) else r['game_number']+1;r['black_score']=0 if r.get('friendly_series',True) else r['black_score'];r['red_score']=0 if r.get('friendly_series',True) else r['red_score'];r['series_complete']=False;r['series_winner']=None;r['series_transition_pending']=False;r['board']=[[0]*r.get('board_size',BOARD_SIZE) for _ in range(r.get('board_size',BOARD_SIZE))];r['black_time']=r.get('duration',START_TIME);r['red_time']=r.get('duration',START_TIME);r['move_history']=[];r['undo_request']=None;r['game_over']=False;r['winner']=0;r['draw']=False;r['abandonment']=False;r['last_move']=None;r['last_move_was_win']=False;r['winning_line']=None;r['rematch_request']=None;r['undo_request']=None;r['stats_recorded']=False;r.pop('result_id',None);r['chat']=[];r['reactions']=[];await broadcast(r)
+    r['starter']=2 if r['starter']==1 else 1;r['turn']=r['starter'];r['game_number']=1 if r.get('friendly_series',True) else r['game_number']+1;r['black_score']=0 if r.get('friendly_series',True) else r['black_score'];r['red_score']=0 if r.get('friendly_series',True) else r['red_score'];r['series_complete']=False;r['series_winner']=None;r['series_transition_pending']=False;r['board']=[[0]*r.get('board_size',BOARD_SIZE) for _ in range(r.get('board_size',BOARD_SIZE))];r['black_time']=r.get('duration',START_TIME);r['red_time']=r.get('duration',START_TIME);r['clock_started']=False;r['last_timer_update']=time.monotonic();r['move_history']=[];r['undo_request']=None;r['game_over']=False;r['winner']=0;r['draw']=False;r['abandonment']=False;r['last_move']=None;r['last_move_was_win']=False;r['winning_line']=None;r['rematch_request']=None;r['undo_request']=None;r['stats_recorded']=False;r.pop('result_id',None);r['chat']=[];r['reactions']=[];await broadcast(r)
 async def abandon_if_disconnected(room_code, player_number, marker):
     """Only forfeit after a reconnect grace period, not on a brief network drop."""
     await asyncio.sleep(RECONNECT_GRACE_SECONDS)
@@ -1392,7 +1405,7 @@ async def invite_player(ws, target_id, duration, size, series_limit=10, game_typ
     acct=connected_accounts.get(ws)
     if not acct: return await send(ws,{'type':'mopyon_invite_result' if game_type=='mopyon' else 'invite_result','success':False,'message':'Connecte-toi pour inviter un joueur.'})
     try:
-        target_id=int(target_id); duration=max(1,min(30,int(duration))); size=3 if game_type=='mopyon' else max(13,min(20,int(size)))
+        target_id=int(target_id); duration_seconds=match_duration_seconds(duration,5); size=3 if game_type=='mopyon' else max(13,min(20,int(size)))
         series_limit=int(series_limit)
         if series_limit not in (2,4,6,8,10): raise ValueError("series_limit")
     except: return await send(ws,{'type':'mopyon_invite_result' if game_type=='mopyon' else 'invite_result','success':False,'message':'Paramètres de défi invalides.'})
@@ -1407,9 +1420,9 @@ async def invite_player(ws, target_id, duration, size, series_limit=10, game_typ
             target_ws=client
     if not target_ws: return await send(ws,{'type':'mopyon_invite_result' if game_type=='mopyon' else 'invite_result','success':False,'message':'Ce joueur n’est plus connecté.'})
     iid=secrets.token_urlsafe(12)
-    invitations[iid]={'from_ws':ws,'to_ws':target_ws,'from':acct,'to_id':target_id,'duration':duration*60,'size':size,'series_limit':series_limit,'game_type':('mopyon' if game_type=='mopyon' else 'gomoku'),'created':time.monotonic()}
+    invitations[iid]={'from_ws':ws,'to_ws':target_ws,'from':acct,'to_id':target_id,'duration':duration_seconds,'size':size,'series_limit':series_limit,'game_type':('mopyon' if game_type=='mopyon' else 'gomoku'),'created':time.monotonic()}
     event_type='mopyon_game_invite' if game_type=='mopyon' else 'game_invite'
-    await send(target_ws,{'type':event_type,'invitation_id':iid,'from_username':acct.get('username'),'duration_minutes':duration,'board_size':size,'series_limit':series_limit,'game_type':('mopyon' if game_type=='mopyon' else 'gomoku')})
+    await send(target_ws,{'type':event_type,'invitation_id':iid,'from_username':acct.get('username'),'duration_minutes':0.5 if duration_seconds==30 else duration_seconds//60,'board_size':size,'series_limit':series_limit,'game_type':('mopyon' if game_type=='mopyon' else 'gomoku')})
     await send(ws,{'type':'mopyon_invite_result' if game_type=='mopyon' else 'invite_result','success':True,'message':'Invitation envoyée.'})
 
 async def invite_response(ws, invitation_id, accepted):
@@ -1883,7 +1896,7 @@ async def handler(ws):
                 elif t=='ttt_voice_leave': await ttt_media_leave(ws,d.get('room'),'voice')
                 elif t=='ttt_voice_signal': await ttt_media_signal(ws,d.get('room'),d.get('to'),d.get('signal_type'),d.get('payload'),'voice')
                 elif t=='create':
-                    try: duration_seconds=max(60,min(1800,int(d.get('duration_minutes',10) or 10)*60))
+                    try: duration_seconds=match_duration_seconds(d.get('duration_minutes',10))
                     except (TypeError,ValueError): duration_seconds=START_TIME
                     try: requested_size=max(13,min(20,int(d.get('board_size',BOARD_SIZE) or BOARD_SIZE)))
                     except (TypeError,ValueError): requested_size=BOARD_SIZE
