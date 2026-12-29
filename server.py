@@ -650,8 +650,15 @@ def active_room_for(ws):
             return room_code
     return None
 
-def remove_spec(ws):
-    for r in rooms.values(): r['spectators'].discard(ws)
+async def remove_spec(ws, keep_room=None, only_room=None):
+    # Remove media peers before removing spectator membership; one count update.
+    for room_code, r in list(rooms.items()):
+        if room_code == keep_room or (only_room and room_code != only_room) or ws not in r['spectators']:
+            continue
+        await camera_leave(ws, room_code)
+        await voice_leave(ws, room_code)
+        r['spectators'].discard(ws)
+        await broadcast(r)
 def level_for_points(points): return 1 + max(0,int(points or 0)//30)
 stats_cache={}
 def get_stats(pid):
@@ -834,13 +841,13 @@ def update_timer(r):
 async def state(r):
     update_timer(r); return {'type':'state','board':r['board'],'board_size':r.get('board_size',BOARD_SIZE),'game_type':r.get('game_type','gomoku'),'turn':r['turn'],'starter':r['starter'],'black_time':r['black_time'],'red_time':r['red_time'],'game_over':r['game_over'],'winner':r['winner'],'draw':r['draw'],'abandonment':r['abandonment'],'black_score':r['black_score'],'red_score':r['red_score'],'game_number':r['game_number'],'friendly_series':bool(r.get('friendly_series',True)),'series_limit':int(r.get('series_limit',10)),'series_complete':bool(r.get('series_complete',False)),'series_winner':r.get('series_winner'),'last_move':r['last_move'],'last_move_was_win':r['last_move_was_win'],'winning_line':r['winning_line'],'rematch_request':r['rematch_request'],'undo_request':r.get('undo_request'),'players':{'1':pstate(r,1),'2':pstate(r,2)},'spectator_count':len(r['spectators']),'spectators_count':len(r['spectators']),'waiting':not (r['players'].get(1,{}).get('connected') and r['players'].get(2,{}).get('connected')),'stats':{'1':get_stats(r['players'].get(1,{}).get('player_id')),'2':get_stats(r['players'].get(2,{}).get('player_id'))},'chat':r.get('chat',[]),'reactions':r.get('reactions',[])[-12:] }
 async def broadcast(r):
-    s=await state(r)
+    s=await state(r); s['room']=next((c for c,rr in rooms.items() if rr is r),None)
     for p in r['players'].values():
         if p.get('socket'): await send(p['socket'],s)
     for ws in list(r['spectators']): await send(ws,s)
 
 async def broadcast_timer(r):
-    message={'type':'timer_update','black_time':r['black_time'],'red_time':r['red_time']}
+    message={'type':'timer_update','room':next((c for c,rr in rooms.items() if rr is r),None),'black_time':r['black_time'],'red_time':r['red_time']}
     targets=[p.get('socket') for p in r['players'].values() if p.get('socket') is not None]
     targets.extend(list(r['spectators']))
     for ws in targets: await send(ws,message)
@@ -898,12 +905,12 @@ async def finish_friendly_round(r):
 async def create(ws, size=BOARD_SIZE, duration=START_TIME, series_limit=10):
     existing=active_room_for(ws)
     if existing: return await send(ws,{'type':'error','message':'Ou deja nan yon match. Kite oswa fini match sa anvan.'})
-    remove_spec(ws)
+    await remove_spec(ws)
     c=code();rooms[c]=room_base(max(13,min(20,int(size or BOARD_SIZE))),max(60,min(1800,int(duration or START_TIME))),series_limit);r=rooms[c];t=session();r['players'][1]={'socket':ws,'connected':True,'session_token':t,'username':username(ws,'Joueur 1'),'player_id':connected_accounts.get(ws,{}).get('player_id')};await send(ws,{'type':'created','room':c,'player':1,'session_token':t,'username':r['players'][1]['username']});await broadcast(r)
 async def join(ws,c):
     existing=active_room_for(ws)
     if existing: return await send(ws,{'type':'error','message':'Ou deja nan yon match. Kite oswa fini match sa anvan.'})
-    remove_spec(ws)
+    await remove_spec(ws)
     c=str(c or '').upper().strip();
     if c not in rooms:return await send(ws,{'type':'error','message':'Room introuvable.'})
     r=rooms[c]
@@ -922,7 +929,7 @@ async def find_match(ws, duration_minutes=10, size=BOARD_SIZE, series_limit=10, 
         duration=START_TIME; board_size=BOARD_SIZE; series_limit=10
     game_type='mopyon' if game_type=='mopyon' else 'gomoku'
     prefs={'duration':duration,'size':board_size,'series_limit':series_limit,'game_type':game_type}
-    remove_spec(ws)
+    await remove_spec(ws)
     queue[:]=[x for x in queue if x is not ws]
     queued_match_settings.pop(ws,None)
     match_index=next((i for i,other in enumerate(queue) if queued_match_settings.get(other,{'duration':START_TIME,'size':BOARD_SIZE,'series_limit':10,'game_type':'gomoku'})==prefs),None)
@@ -942,25 +949,40 @@ async def cancel(ws):
     queued_match_settings.pop(ws,None)
     await send(ws,{'type':'match_cancelled'})
 async def watch(ws,c):
-    if active_room_for(ws): return await send(ws,{'type':'watch_error','success':False,'message':'Ou deja ap jwe yon match.'})
     c=str(c or '').upper().strip()
+    # Do not change a participant into a spectator, including between rounds.
+    if active_room_for(ws) or any(find(r,ws) is not None and (rc==c or (r.get('friendly_series') and not r.get('series_complete'))) for rc,r in rooms.items()):
+        return await send(ws,{'type':'watch_error','success':False,'message':'Ou deja ap jwe yon match.'})
     if c not in rooms:return await send(ws,{'type':'watch_error','success':False,'message':'Match sa pa egziste.'})
-    remove_spec(ws);r=rooms[c];r['spectators'].add(ws);await send(ws,{'type':'mopyon_watching' if r.get('game_type')=='mopyon' else 'watching','room':c,'spectator':True,'game_type':r.get('game_type','gomoku')});await broadcast(r)
-async def live(ws):
+    await remove_spec(ws, keep_room=c)
+    queue[:]=[x for x in queue if x is not ws]
+    queued_match_settings.pop(ws,None)
+    r=rooms[c];r['spectators'].add(ws)
+    await send(ws,{'type':'mopyon_watching' if r.get('game_type')=='mopyon' else 'watching','room':c,'spectator':True,'game_type':r.get('game_type','gomoku'),'board_size':r.get('board_size',BOARD_SIZE)})
+    await broadcast(r)
+
+def live_match_data(game_type=None):
     out=[]
     for c,r in rooms.items():
-        if len(r['players'])==2 and not r['game_over'] and all(p.get('connected') for p in r['players'].values()):
-            out.append({'room':c,'player1':pstate(r,1)['username'],'player2':pstate(r,2)['username'],'spectator_count':len(r['spectators']),'game_over':r['game_over'],'game_type':r.get('game_type','gomoku')})
-    await send(ws,{'type':'live_matches','matches':out})
+        if game_type and r.get('game_type','gomoku')!=game_type: continue
+        between_rounds=r.get('friendly_series') and r.get('series_transition_pending') and not r.get('series_complete')
+        if len(r['players'])==2 and (not r['game_over'] or between_rounds) and all(p.get('connected') for p in r['players'].values()):
+            out.append({'room':c,'player1':pstate(r,1)['username'],'player2':pstate(r,2)['username'],'spectator_count':len(r['spectators']),'game_over':r['game_over'],'game_type':r.get('game_type','gomoku'),'board_size':r.get('board_size',BOARD_SIZE)})
+    return out
+
+async def live(ws):
+    await send(ws,{'type':'live_matches','matches':live_match_data()})
 async def reconnect(ws,c,n,t):
     c=str(c or '').upper().strip()
     try:n=int(n)
     except:return
     if c not in rooms or n not in rooms[c]['players'] or rooms[c]['players'][n].get('session_token')!=t:return await send(ws,{'type':'error','message':'Session token invalid.'})
-    r=rooms[c];remove_spec(ws)
+    r=rooms[c];await remove_spec(ws)
     # If the same player reconnects from a new socket, invalidate the old socket's room membership.
     old_socket=r['players'][n].get('socket')
     if old_socket is not None and old_socket is not ws:
+        await camera_leave(old_socket,c)
+        await voice_leave(old_socket,c)
         try: await send(old_socket,{'type':'session_replaced','message':'Kont sa a konekte sou yon lòt koneksyon.'})
         except Exception: pass
     r['players'][n]['socket']=ws;r['players'][n]['connected']=True;r['players'][n].pop('disconnected_at',None);r['players'][n].pop('disconnect_marker',None)
@@ -1062,13 +1084,13 @@ async def camera_join(ws, c):
     r=rooms[c]; n=find(r,ws); is_spec=ws in r['spectators']
     if n is None and not is_spec: return
     peers=[]
-    for player in r['players'].values():
+    for player_no,player in r['players'].items():
         other=player.get('socket')
         if other is not None and other is not ws:
-            peers.append({'peer_id':str(id(other)),'make_offer':True if is_spec else id(ws)<id(other)})
+            peers.append({'peer_id':str(id(other)),'make_offer':True if is_spec else id(ws)<id(other),'player_number':player_no,'username':player.get('username',f'Joueur {player_no}')})
     if not is_spec:
         for other in list(r['spectators']):
-            if other is not ws: peers.append({'peer_id':str(id(other)),'make_offer':True})
+            if other is not ws: peers.append({'peer_id':str(id(other)),'make_offer':False})
     await send(ws,{'type':'camera_peer_list','room':c,'peers':peers,'ice_servers':get_rtc_ice_servers()})
     if not is_spec:
         for player in r['players'].values():
@@ -1076,7 +1098,7 @@ async def camera_join(ws, c):
             if other is not None and other is not ws:
                 await send(other,{'type':'camera_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':id(other)<id(ws),'ice_servers':get_rtc_ice_servers()})
         for other in list(r['spectators']):
-            if other is not ws: await send(other,{'type':'camera_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':False,'ice_servers':get_rtc_ice_servers()})
+            if other is not ws: await send(other,{'type':'camera_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':True,'player_number':n,'username':r['players'][n].get('username',f'Joueur {n}'),'ice_servers':get_rtc_ice_servers()})
 
 async def camera_leave(ws, c):
     c=str(c or '').upper().strip()
@@ -1090,6 +1112,30 @@ async def camera_leave(ws, c):
     for other in list(r['spectators']):
         if other is not ws: await send(other,{'type':'camera_peer_leave','room':c,'peer_id':peer_id})
 
+def spectator_receive_only(payload, kind):
+    if not isinstance(payload,dict) or payload.get('type') not in ('offer','answer'):
+        return False
+    sdp=payload.get('sdp')
+    if not isinstance(sdp,str) or len(sdp)>12000: return False
+    directions={'a=sendrecv','a=sendonly','a=recvonly','a=inactive'}
+    session_direction='a=sendrecv'
+    sections=[]; current=None
+    for raw in sdp.splitlines():
+        line=raw.strip()
+        if line.startswith('m='):
+            fields=line[2:].split()
+            if len(fields)<3:return False
+            try: port=int(fields[1].split('/')[0])
+            except ValueError:return False
+            current=[fields[0],port,None]
+            sections.append(current)
+        elif line in directions:
+            if current is None:session_direction=line
+            elif current[2] is not None:return False
+            else:current[2]=line
+    active=[m for m in sections if m[1]!=0]
+    return bool(sections) and all(media==kind and (direction or session_direction) in ('a=recvonly','a=inactive') for media,port,direction in active) and any(m[0]==kind for m in sections)
+
 async def camera_signal(ws, c, to, signal_type, payload):
     c=str(c or '').upper().strip()
     if c not in rooms: return
@@ -1098,18 +1144,16 @@ async def camera_signal(ws, c, to, signal_type, payload):
     if str(signal_type or '') not in ('description','ice','ready'): return
     if is_spec:
         if signal_type == 'ready': return
-        if signal_type == 'description':
-            offer=payload if isinstance(payload,dict) else {}
-            sdp=str(offer.get('sdp') or '')
-            if offer.get('type')!='offer' or 'a=recvonly' not in sdp or 'a=sendonly' in sdp or 'a=sendrecv' in sdp: return
+        if signal_type == 'description' and not spectator_receive_only(payload,'video'): return
     try: target_id=int(to)
     except (TypeError,ValueError): return
     targets=[]
     for player in r['players'].values():
         other=player.get('socket')
         if other is not None and other is not ws and id(other)==target_id: targets.append(other)
-    for other in list(r['spectators']):
-        if other is not ws and id(other)==target_id: targets.append(other)
+    if not is_spec:
+        for other in list(r['spectators']):
+            if other is not ws and id(other)==target_id: targets.append(other)
     if not targets: return
     safe_payload=payload if isinstance(payload,dict) else {}
     if len(json.dumps(safe_payload))>12000: return
@@ -1122,19 +1166,19 @@ async def voice_join(ws, c):
     if n is None and not is_spec: return
     peers=[]
     muted_map=r.setdefault('voice_muted',{})
-    for player in r['players'].values():
+    for player_no,player in r['players'].items():
         other=player.get('socket')
         if other is not None and other is not ws:
-            peers.append({'peer_id':str(id(other)),'make_offer':True if is_spec else id(ws)<id(other),'muted':muted_map.get(str(id(other)),True)})
+            peers.append({'peer_id':str(id(other)),'make_offer':True if is_spec else id(ws)<id(other),'muted':muted_map.get(str(id(other)),True),'player_number':player_no,'username':player.get('username',f'Joueur {player_no}')})
     if not is_spec:
         for other in list(r['spectators']):
             if other is not ws:
-                peers.append({'peer_id':str(id(other)),'make_offer':True,'muted':True})
+                peers.append({'peer_id':str(id(other)),'make_offer':False,'muted':True})
     await send(ws,{'type':'voice_peer_list','room':c,'peers':peers,'ice_servers':get_rtc_ice_servers()})
     if not is_spec:
         for other in list(r['spectators']):
             if other is not ws:
-                await send(other,{'type':'voice_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':False,'muted':muted_map.get(str(id(ws)),True),'ice_servers':get_rtc_ice_servers()})
+                await send(other,{'type':'voice_peer_join','room':c,'peer_id':str(id(ws)),'make_offer':True,'player_number':n,'muted':muted_map.get(str(id(ws)),True),'ice_servers':get_rtc_ice_servers()})
 
 async def voice_mute(ws, c, muted):
     c=str(c or '').upper().strip()
@@ -1175,18 +1219,16 @@ async def voice_signal(ws, c, to, signal_type, payload):
     if signal_type not in ('description','ice','ready'): return
     if is_spec:
         if signal_type == 'ready': return
-        if signal_type == 'description':
-            offer=payload if isinstance(payload,dict) else {}
-            sdp=str(offer.get('sdp') or '')
-            if offer.get('type')!='offer' or 'a=recvonly' not in sdp or 'a=sendonly' in sdp or 'a=sendrecv' in sdp: return
+        if signal_type == 'description' and not spectator_receive_only(payload,'audio'): return
     try: target_id=int(to)
     except (TypeError,ValueError): return
     targets=[]
     for player in r['players'].values():
         other=player.get('socket')
         if other is not None and other is not ws and id(other)==target_id: targets.append(other)
-    for other in list(r['spectators']):
-        if other is not ws and id(other)==target_id: targets.append(other)
+    if not is_spec:
+        for other in list(r['spectators']):
+            if other is not ws and id(other)==target_id: targets.append(other)
     if not targets: return
     safe_payload=payload if isinstance(payload,dict) else {}
     # Payload size cap prevents signaling messages from becoming a general data channel.
@@ -1243,7 +1285,7 @@ async def disconnect(ws):
         if ws in ttt_room_value.get('sockets',{}).values():
             await ttt_leave(ws,ttt_code_value)
     connected_accounts.pop(ws,None)
-    remove_spec(ws)
+    await remove_spec(ws)
     for room_code,r in list(rooms.items()):
         n=find(r,ws)
         if n is None:
@@ -1252,7 +1294,8 @@ async def disconnect(ws):
         # A replaced socket must not mark the newer connection as disconnected.
         if p.get('socket') is not ws:
             continue
-        # Notify other participants so they can discard stale voice peers after a socket drop.
+        # Notify other participants so they can discard stale media peers after a socket drop.
+        await camera_leave(ws,room_code)
         await voice_leave(ws,room_code)
         p['connected']=False; p['socket']=None
         marker=secrets.token_urlsafe(12)
@@ -1375,7 +1418,7 @@ async def invite_response(ws, invitation_id, accepted):
         previous_room=active_room_for(participant)
         if previous_room:
             await leave_match(participant, previous_room)
-        remove_spec(participant)
+        await remove_spec(participant)
     c=code(); r=room_base(inv['size'],inv['duration'],inv.get('series_limit',10),inv.get('game_type','gomoku')); rooms[c]=r
     p1=connected_accounts[inviter]; p2=connected_accounts[invitee]; t1=session(); t2=session()
     r['players']={1:{'socket':inviter,'connected':True,'session_token':t1,'username':p1['username'],'player_id':p1['player_id']},2:{'socket':invitee,'connected':True,'session_token':t2,'username':p2['username'],'player_id':p2['player_id']}}
@@ -1837,14 +1880,11 @@ async def handler(ws):
                 elif t=='join':await join(ws,d.get('room',d.get('room_code',d.get('code'))))
                 elif t in ('watch','spectate','mopyon_watch'):await watch(ws,d.get('room',d.get('room_code',d.get('code'))))
                 elif t in ('stop_watching','leave_spectator'):
-                    watched_room=next((rc for rc,rr in rooms.items() if ws in rr['spectators']),None)
-                    remove_spec(ws)
-                    if watched_room in rooms: await broadcast(rooms[watched_room])
+                    await remove_spec(ws, only_room=str(d.get('room') or '').upper().strip() or None)
                     await send(ws,{'type':'watch_stopped'})
                 elif t=='live_matches':await live(ws)
                 elif t=='mopyon_live_matches':
-                    matches=[{'room':c,'player1':pstate(r,1)['username'],'player2':pstate(r,2)['username'],'spectator_count':len(r['spectators']),'game_over':r['game_over']} for c,r in rooms.items() if r.get('game_type')=='mopyon' and len(r['players'])==2 and not r['game_over'] and all(p.get('connected') for p in r['players'].values())]
-                    await send(ws,{'type':'mopyon_live_matches','matches':matches})
+                    await send(ws,{'type':'mopyon_live_matches','matches':live_match_data('mopyon')})
                 elif t=='rooms_list':await rooms_list(ws)
                 elif t=='chat':await chat(ws,d.get('room'),d.get('message',d.get('text')))
                 elif t=='room_reaction':await room_reaction(ws,d.get('room'),d.get('emoji'))
