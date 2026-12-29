@@ -1228,6 +1228,9 @@ async def abandon_if_disconnected(room_code, player_number, marker):
     r=rooms.get(room_code)
     if not r or (r.get('game_over') and (not r.get('paryaj_id') or r.get('series_complete'))):
         return
+    if r.get('paryaj_id') and r.get('game_over') and int(r.get('game_number',1))>=int(r.get('series_limit',10)):
+        await finish_friendly_round(r)
+        return
     p=r.get('players',{}).get(player_number,{})
     if p.get('connected') or p.get('disconnect_marker') != marker or p.get('socket') is not None:
         return
@@ -1410,6 +1413,11 @@ async def leave_match(ws, c):
     r=rooms[c]; n=find(r,ws)
     if n is None: return await send(ws,{'type':'leave_match_result','success':True,'room':c})
     if r.get('paryaj_id') and not r.get('series_complete'):
+        # The final round may already be over while its series task is scheduled.
+        # Never replace that completed result with an abandonment.
+        if r.get('game_over') and int(r.get('game_number',1))>=int(r.get('series_limit',10)):
+            await finish_friendly_round(r)
+            return await send(ws,{'type':'leave_match_result','success':True,'room':c})
         other=2 if n==1 else 1
         r['game_over']=True; r['series_complete']=True; r['abandonment']=True; r['draw']=False; r['winning_line']=None
         if r['players'].get(other,{}).get('connected'):
