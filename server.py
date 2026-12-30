@@ -20,7 +20,7 @@ DATABASE_URL=os.environ.get('DATABASE_URL'); TOURNAMENT_PAYMENT_SECRET=os.enviro
 if DATABASE_URL:
     try:
         db=psycopg.connect(DATABASE_URL); db.autocommit=True
-        c=db.cursor(); c.execute('''CREATE TABLE IF NOT EXISTS players (id SERIAL PRIMARY KEY, username VARCHAR(50) UNIQUE NOT NULL, email VARCHAR(255) UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS points INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS wins INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS losses INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS draws INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS avatar_key TEXT"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS adult_confirmed_at TIMESTAMPTZ"); c.execute('''CREATE TABLE IF NOT EXISTS account_sessions (token_hash VARCHAR(64) PRIMARY KEY, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute('''CREATE TABLE IF NOT EXISTS password_reset_codes(player_id INTEGER PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE, code_hash TEXT NOT NULL, salt TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, send_count INTEGER NOT NULL DEFAULT 1, window_started_at TIMESTAMPTZ NOT NULL, last_sent_at TIMESTAMPTZ NOT NULL)'''); c.execute('''CREATE TABLE IF NOT EXISTS player_match_results (match_key VARCHAR(100) NOT NULL, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, result VARCHAR(8) NOT NULL CHECK (result IN ('win','loss','draw')), points_earned INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(match_key,player_id))'''); c.execute('CREATE INDEX IF NOT EXISTS idx_player_match_results_created ON player_match_results(created_at)'); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS rating_last_played DATE NOT NULL DEFAULT CURRENT_DATE"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS rating_decay_through DATE NOT NULL DEFAULT CURRENT_DATE"); c.close(); print('PostgreSQL database connected.')
+        c=db.cursor(); c.execute('''CREATE TABLE IF NOT EXISTS players (id SERIAL PRIMARY KEY, username VARCHAR(50) UNIQUE NOT NULL, email VARCHAR(255) UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS points INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS wins INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS losses INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS draws INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS avatar_key TEXT"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS username_changed_at TIMESTAMPTZ"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS adult_confirmed_at TIMESTAMPTZ"); c.execute('''CREATE TABLE IF NOT EXISTS account_sessions (token_hash VARCHAR(64) PRIMARY KEY, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute('''CREATE TABLE IF NOT EXISTS password_reset_codes(player_id INTEGER PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE, code_hash TEXT NOT NULL, salt TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, send_count INTEGER NOT NULL DEFAULT 1, window_started_at TIMESTAMPTZ NOT NULL, last_sent_at TIMESTAMPTZ NOT NULL)'''); c.execute('''CREATE TABLE IF NOT EXISTS player_match_results (match_key VARCHAR(100) NOT NULL, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, result VARCHAR(8) NOT NULL CHECK (result IN ('win','loss','draw')), points_earned INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(match_key,player_id))'''); c.execute('CREATE INDEX IF NOT EXISTS idx_player_match_results_created ON player_match_results(created_at)'); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS rating_last_played DATE NOT NULL DEFAULT CURRENT_DATE"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS rating_decay_through DATE NOT NULL DEFAULT CURRENT_DATE"); c.close(); print('PostgreSQL database connected.')
     except Exception as e: print('Database connection error:',repr(e)); db=None
 
 # Additive tournament schema; existing tables and game features are preserved.
@@ -169,11 +169,21 @@ async def register(ws,u,e,p,pc,adult_confirmed=None):
     if len(p)<8: return await send(ws,{'type':'register_result','success':False,'message':'Password la dwe genyen omwen 8 karaktè.'})
     if p!=pc: return await send(ws,{'type':'register_result','success':False,'message':'Password yo pa menm.'})
     try:
-        c=db.cursor(); c.execute('SELECT id FROM players WHERE LOWER(username)=LOWER(%s)',(u,));
-        if c.fetchone(): c.close(); return await send(ws,{'type':'register_result','success':False,'message':'Pseudo sa deja itilize.'})
-        c.execute('SELECT id FROM players WHERE LOWER(email)=LOWER(%s)',(e,));
-        if c.fetchone(): c.close(); return await send(ws,{'type':'register_result','success':False,'message':'Email sa deja itilize.'})
-        c.execute('INSERT INTO players(username,email,password_hash,adult_confirmed_at) VALUES(%s,%s,%s,NOW()) RETURNING id',(u,e,hash_password(p))); pid=c.fetchone()[0]; c.close(); t=secrets.token_urlsafe(32); set_account(ws,pid,u,e,t)
+        password_hash=hash_password(p)
+        # Serialize registrations and renames that target the same case-insensitive pseudo.
+        error=None
+        with db.transaction():
+            with db.cursor() as c:
+                c.execute('SELECT pg_advisory_xact_lock(hashtextextended(LOWER(%s), 0))',(u,))
+                c.execute('SELECT id FROM players WHERE LOWER(username)=LOWER(%s)',(u,))
+                if c.fetchone(): error='Pseudo sa deja itilize.'
+                else:
+                    c.execute('SELECT id FROM players WHERE LOWER(email)=LOWER(%s)',(e,))
+                    if c.fetchone(): error='Email sa deja itilize.'
+                    else:
+                        c.execute('INSERT INTO players(username,email,password_hash,adult_confirmed_at) VALUES(%s,%s,%s,NOW()) RETURNING id',(u,e,password_hash)); pid=c.fetchone()[0]
+        if error: return await send(ws,{'type':'register_result','success':False,'message':error})
+        t=secrets.token_urlsafe(32); set_account(ws,pid,u,e,t)
         await send(ws,{'type':'register_result','success':True,'message':'Kont lan kreye avèk siksè.','player_id':pid,'username':u,'email':e,'account_token':t,**rating_stats(0,0,0,0)})
     except Exception as ex: print('Register error:',repr(ex)); await send(ws,{'type':'register_result','success':False,'message':'Erè pandan kreyasyon kont lan.'})
 async def login(ws,l,p):
@@ -1490,6 +1500,71 @@ def player_in_match(player_id, ignore_reservation=False):
             return True
     return False
 
+async def change_username(ws, payload):
+    acct=connected_accounts.get(ws)
+    pid=acct.get('player_id') if acct else None
+    result={'type':'change_username_result','player_id':pid,'success':False}
+    if not pid:
+        return await send(ws,{**result,'message':'Konekte sou kont ou pou chanje pseudo ou.'})
+    new_name=payload.get('username')
+    new_name=new_name.strip() if isinstance(new_name,str) else ''
+    if not valid_username(new_name):
+        return await send(ws,{**result,'message':'Pseudo a dwe gen 3–50 karaktè: lèt, chif oswa _ sèlman.'})
+    if player_in_match(pid):
+        return await send(ws,{**result,'message':'Tann seri match ou a fini anvan ou chanje pseudo ou.'})
+    db=ensure_db_connection()
+    if db is None:
+        return await send(ws,{**result,'message':'Sèvè a pa kapab sove pseudo a kounye a.'})
+    try:
+        error=None
+        next_allowed=None
+        changed=False
+        with db.transaction():
+            with db.cursor() as c:
+                c.execute('SELECT pg_advisory_xact_lock(hashtextextended(LOWER(%s), 0))',(new_name,))
+                c.execute("SELECT username, username_changed_at + INTERVAL '30 days', COALESCE(username_changed_at + INTERVAL '30 days' <= NOW(), TRUE) FROM players WHERE id=%s FOR UPDATE",(pid,))
+                row=c.fetchone()
+                if not row: error='Kont jwè a pa disponib.'
+                elif row[0]==new_name: error='Se deja pseudo ou genyen an.'
+                elif not row[2]:
+                    error='Ou ka chanje pseudo ou yon fwa chak 30 jou.'
+                    next_allowed=row[1].isoformat()
+                else:
+                    c.execute('SELECT id FROM players WHERE LOWER(username)=LOWER(%s) AND id<>%s LIMIT 1',(new_name,pid))
+                    if c.fetchone(): error='Pseudo sa deja itilize.'
+                    else:
+                        c.execute("UPDATE players SET username=%s, username_changed_at=NOW() WHERE id=%s RETURNING username_changed_at + INTERVAL '30 days'",(new_name,pid))
+                        next_allowed=c.fetchone()[0].isoformat()
+                        changed=True
+        if not changed:
+            return await send(ws,{**result,'message':error,'next_allowed_at':next_allowed})
+        # Keep the same player ID and sessions. Preserve all saved scores and archived results.
+        for info in account_tokens.values():
+            if str(info.get('player_id'))==str(pid): info['username']=new_name
+        peers=[]
+        for peer,info in list(connected_accounts.items()):
+            if str(info.get('player_id'))==str(pid):
+                info['username']=new_name
+                if peer is not ws: peers.append(peer)
+        # Synchronize names in waiting rooms, without altering any historical match.
+        for room in rooms.values():
+            players=room.get('players',{})
+            if len(players)==1 and not room.get('game_over'):
+                for info in players.values():
+                    if str(info.get('player_id'))==str(pid): info['username']=new_name
+        for room in ttt_rooms.values():
+            if room.get('status')=='waiting':
+                for side,owner in room.get('ids',{}).items():
+                    if str(owner)==str(pid): room['players'][side]=new_name
+        packet={'success':True,'player_id':pid,'username':new_name,'next_allowed_at':next_allowed,'message':'Pseudo ou chanje avèk siksè.'}
+        await send(ws,{'type':'change_username_result',**packet})
+        for peer in peers: await send(peer,{'type':'username_changed',**packet})
+    except psycopg.errors.UniqueViolation:
+        await send(ws,{**result,'message':'Pseudo sa deja itilize.'})
+    except Exception as ex:
+        print('Username change error:',repr(ex))
+        await send(ws,{**result,'message':'Nou pa rive chanje pseudo a. Eseye ankò.'})
+
 def invite_result_type(game_type):
     return 'mopyon_invite_result' if game_type=='mopyon' else 'invite_result'
 
@@ -2011,6 +2086,7 @@ async def handler(ws):
                 elif t=='ttt_join': await ttt_join(ws,d.get('room'))
                 elif t=='ttt_move': await ttt_move(ws,d.get('room'),d.get('index'))
                 elif t=='update_avatar':await update_avatar(ws,d)
+                elif t=='change_username':await change_username(ws,d)
                 elif t=='restore_session':await restore_session(ws,d.get('account_token'))
                 elif t=='logout_session':await logout_session(ws,d.get('account_token'))
                 elif t=='online_players':await online_players(ws)
