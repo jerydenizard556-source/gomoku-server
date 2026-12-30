@@ -922,7 +922,8 @@ def winline(b,rr,cc,p,target=5):
         while 0<=r<size and 0<=c<size and b[r][c]==p: line.insert(0,(r,c)); r-=dr;c-=dc
         r,c=rr+dr,cc+dc
         while 0<=r<size and 0<=c<size and b[r][c]==p: line.append((r,c));r+=dr;c+=dc
-        if len(line)>=target:return line
+        # A win requires the complete contiguous line to equal the target.
+        if len(line)==target:return line
     return None
 def update_timer(r):
     if not r.get('clock_started',False) or r['game_over'] or r['rematch_request'] is not None: r['last_timer_update']=time.monotonic(); return
