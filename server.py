@@ -770,8 +770,8 @@ def calculate_elo_changes(player_a_rating, player_b_rating, winner, rounds=1, ac
 
 async def record_result(r):
     if r.get('stats_recorded') or not r.get('game_over'): return
-    # Friendly Gomoku/Mopyon series must affect ELO once, after the full series ends.
-    if r.get('friendly_series', True) and not r.get('series_complete', False): return
+    # Each completed rated round counts immediately; the series score is presentation only.
+    winner=r.setdefault('rating_round_winner', 0 if r.get('draw') else int(r.get('winner') or 0))
     match_key=str(r.setdefault('result_id',secrets.token_urlsafe(24)))
     database=ensure_db_connection()
     if database is None: return
@@ -799,16 +799,8 @@ async def record_result(r):
                 if len(rating_rows)!=2: return
                 rating_a,matches_a=rating_rows[participants[0]['pid']]
                 rating_b,matches_b=rating_rows[participants[1]['pid']]
-                winner=int(r.get('winner') or 0) if not r.get('draw') else 0
-                rounds=1
-                actual_a=None
-                if r.get('friendly_series',True) and not r.get('abandonment'):
-                    rounds=max(1,int(r.get('game_number',1)))
-                    black=int(r.get('black_score',0)); red=int(r.get('red_score',0))
-                    drawn=max(0,rounds-black-red)
-                    actual_a=(black+0.5*drawn)/rounds
                 new_a,new_b,delta_a,delta_b=calculate_elo_changes(
-                    rating_a,rating_b,winner,rounds,actual_a,matches_a,matches_b)
+                    rating_a,rating_b,winner,1,None,matches_a,matches_b)
                 changes={1:(new_a,delta_a),2:(new_b,delta_b)}
                 for player in participants:
                     pid=player['pid']
@@ -966,14 +958,15 @@ async def broadcast_timer(r):
 
 async def finish_friendly_round(r):
     """Advance friendly matches automatically through ten rounds."""
-    if not r.get('friendly_series', True) or not r.get('game_over') or r.get('series_transition_pending'):
+    if not r.get('friendly_series', True) or not r.get('game_over') or r.get('series_transition_pending') or r.get('series_complete'):
         return
     r['series_transition_pending'] = True
     room_code = next((key for key, value in rooms.items() if value is r), None)
     round_no = int(r.get('game_number', 1))
     limit = int(r.get('series_limit', 10))
+    # Persist the last round before any series-level winner overwrites r['winner'].
+    await record_result(r)
     if round_no < limit:
-        await record_result(r)
         if room_code:
             await broadcast(r)
         await asyncio.sleep(2)
@@ -998,6 +991,7 @@ async def finish_friendly_round(r):
         r['winning_line'] = None
         r['stats_recorded'] = False
         r.pop('result_id', None)
+        r.pop('rating_round_winner', None)
         r['series_transition_pending'] = False
         r['last_timer_update'] = time.monotonic()
         if room_code:
@@ -1011,7 +1005,6 @@ async def finish_friendly_round(r):
     r['winner'] = series_winner
     r['draw'] = series_winner == 0
     r['series_transition_pending'] = False
-    await record_result(r)
     if room_code:
         await broadcast(r)
 
@@ -1149,6 +1142,7 @@ async def move(ws,c,rr,cc):
     else:r['turn']=2 if n==1 else 1
     if r['game_over']:
         if r.get('friendly_series', True):
+            await record_result(r)
             asyncio.create_task(finish_friendly_round(r))
         else:
             await record_result(r)
@@ -1170,7 +1164,7 @@ async def rematch_resp(ws,c,accepted):
     if n is None or q is None or n==q:return
     if accepted:
         r['starter']=2 if r['starter']==1 else 1;r['turn']=r['starter'];r['game_number']=1 if r.get('friendly_series',True) else r['game_number']+1;r['black_score']=0 if r.get('friendly_series',True) else r['black_score'];r['red_score']=0 if r.get('friendly_series',True) else r['red_score'];r['series_complete']=False;r['series_winner']=None;r['series_transition_pending']=False;r['board']=[[0]*r.get('board_size',BOARD_SIZE) for _ in range(r.get('board_size',BOARD_SIZE))];r['black_time']=r.get('duration',START_TIME);r['red_time']=r.get('duration',START_TIME);r['clock_started']=False;r['last_timer_update']=time.monotonic();r['move_history']=[];r['undo_request']=None;r['game_over']=False;r['winner']=0;r['draw']=False;r['abandonment']=False;r['last_move']=None;r['last_move_was_win']=False;r['winning_line']=None
-    r['rematch_request']=None;r['undo_request']=None;r['stats_recorded']=False;r.pop('result_id',None);r['chat']=[];r['reactions']=[];r['last_timer_update']=time.monotonic();await broadcast(r)
+    r['rematch_request']=None;r['undo_request']=None;r['stats_recorded']=False;r.pop('result_id',None);r.pop('rating_round_winner',None);r['chat']=[];r['reactions']=[];r['last_timer_update']=time.monotonic();await broadcast(r)
 async def room_reaction(ws,c,emoji):
     c=str(c or '').upper().strip()
     if c not in rooms: return
@@ -1367,7 +1361,7 @@ async def reset(ws,c):
     r=rooms[c];n=find(r,ws)
     if n is None or not r['game_over']:return
     if r.get('friendly_series',True) and not r.get('series_complete',False): return
-    r['starter']=2 if r['starter']==1 else 1;r['turn']=r['starter'];r['game_number']=1 if r.get('friendly_series',True) else r['game_number']+1;r['black_score']=0 if r.get('friendly_series',True) else r['black_score'];r['red_score']=0 if r.get('friendly_series',True) else r['red_score'];r['series_complete']=False;r['series_winner']=None;r['series_transition_pending']=False;r['board']=[[0]*r.get('board_size',BOARD_SIZE) for _ in range(r.get('board_size',BOARD_SIZE))];r['black_time']=r.get('duration',START_TIME);r['red_time']=r.get('duration',START_TIME);r['clock_started']=False;r['last_timer_update']=time.monotonic();r['move_history']=[];r['undo_request']=None;r['game_over']=False;r['winner']=0;r['draw']=False;r['abandonment']=False;r['last_move']=None;r['last_move_was_win']=False;r['winning_line']=None;r['rematch_request']=None;r['undo_request']=None;r['stats_recorded']=False;r.pop('result_id',None);r['chat']=[];r['reactions']=[];await broadcast(r)
+    r['starter']=2 if r['starter']==1 else 1;r['turn']=r['starter'];r['game_number']=1 if r.get('friendly_series',True) else r['game_number']+1;r['black_score']=0 if r.get('friendly_series',True) else r['black_score'];r['red_score']=0 if r.get('friendly_series',True) else r['red_score'];r['series_complete']=False;r['series_winner']=None;r['series_transition_pending']=False;r['board']=[[0]*r.get('board_size',BOARD_SIZE) for _ in range(r.get('board_size',BOARD_SIZE))];r['black_time']=r.get('duration',START_TIME);r['red_time']=r.get('duration',START_TIME);r['clock_started']=False;r['last_timer_update']=time.monotonic();r['move_history']=[];r['undo_request']=None;r['game_over']=False;r['winner']=0;r['draw']=False;r['abandonment']=False;r['last_move']=None;r['last_move_was_win']=False;r['winning_line']=None;r['rematch_request']=None;r['undo_request']=None;r['stats_recorded']=False;r.pop('result_id',None);r.pop('rating_round_winner',None);r['chat']=[];r['reactions']=[];await broadcast(r)
 async def abandon_if_disconnected(room_code, player_number, marker):
     """Only forfeit after a reconnect grace period, not on a brief network drop."""
     await asyncio.sleep(RECONNECT_GRACE_SECONDS)
