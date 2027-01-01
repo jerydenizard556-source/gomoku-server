@@ -877,7 +877,8 @@ async def send_leaderboard(ws, period='all'):
         c=database.cursor()
         if period=='all':
             c.execute('''SELECT id,username,points,wins,losses,draws,(wins+losses+draws) AS matches_played,points,wins+losses+draws
-                         FROM players ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(username) ASC LIMIT 200''')
+                         FROM players WHERE (COALESCE(wins,0)+COALESCE(losses,0)+COALESCE(draws,0)) >= 1
+                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(username) ASC''')
         elif period=='month':
             # Calendar month, not a rolling 30-day window.
             c.execute('''SELECT p.id,p.username,GREATEST(0,COALESCE(SUM(h.points_earned),0)) AS points,
@@ -889,7 +890,7 @@ async def send_leaderboard(ws, period='all'):
                          WHERE h.created_at >= date_trunc('month', CURRENT_TIMESTAMP)
                            AND h.created_at < date_trunc('month', CURRENT_TIMESTAMP) + INTERVAL '1 month'
                          GROUP BY p.id,p.username
-                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(p.username) ASC LIMIT 200''')
+                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(p.username) ASC''')
         else:
             c.execute('''SELECT p.id,p.username,GREATEST(0,COALESCE(SUM(h.points_earned),0)) AS points,
                                 COUNT(*) FILTER (WHERE h.result='win') AS wins,
@@ -899,7 +900,7 @@ async def send_leaderboard(ws, period='all'):
                          FROM players p JOIN player_match_results h ON h.player_id=p.id
                          WHERE h.created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'
                          GROUP BY p.id,p.username
-                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(p.username) ASC LIMIT 200''')
+                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(p.username) ASC''')
         rows=c.fetchall(); c.close()
         players=[]
         for row in rows:
