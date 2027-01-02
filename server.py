@@ -23,6 +23,22 @@ if DATABASE_URL:
         c=db.cursor(); c.execute('''CREATE TABLE IF NOT EXISTS players (id SERIAL PRIMARY KEY, username VARCHAR(50) UNIQUE NOT NULL, email VARCHAR(255) UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS points INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS wins INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS losses INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS draws INTEGER NOT NULL DEFAULT 0"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS avatar_key TEXT"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS username_changed_at TIMESTAMPTZ"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS adult_confirmed_at TIMESTAMPTZ"); c.execute('''CREATE TABLE IF NOT EXISTS account_sessions (token_hash VARCHAR(64) PRIMARY KEY, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''); c.execute('''CREATE TABLE IF NOT EXISTS password_reset_codes(player_id INTEGER PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE, code_hash TEXT NOT NULL, salt TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, send_count INTEGER NOT NULL DEFAULT 1, window_started_at TIMESTAMPTZ NOT NULL, last_sent_at TIMESTAMPTZ NOT NULL)'''); c.execute('''CREATE TABLE IF NOT EXISTS player_match_results (match_key VARCHAR(100) NOT NULL, player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE, result VARCHAR(8) NOT NULL CHECK (result IN ('win','loss','draw')), points_earned INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(match_key,player_id))'''); c.execute('CREATE INDEX IF NOT EXISTS idx_player_match_results_created ON player_match_results(created_at)'); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS rating_last_played DATE NOT NULL DEFAULT CURRENT_DATE"); c.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS rating_decay_through DATE NOT NULL DEFAULT CURRENT_DATE"); c.close(); print('PostgreSQL database connected.')
     except Exception as e: print('Database connection error:',repr(e)); db=None
 
+# Optional match metadata for the Control Center. Failure must not stop games.
+if db is not None:
+    try:
+        with db.cursor() as c:
+            c.execute("""CREATE TABLE IF NOT EXISTS admin_match_round_details (
+                match_key VARCHAR(100) PRIMARY KEY,
+                player1_id INTEGER NOT NULL, player2_id INTEGER NOT NULL,
+                game_type TEXT NOT NULL, mode TEXT NOT NULL,
+                score1 INTEGER NOT NULL, score2 INTEGER NOT NULL,
+                series_key TEXT NOT NULL, round_number INTEGER NOT NULL,
+                series_limit INTEGER, series_complete BOOLEAN NOT NULL,
+                series_winner_id INTEGER, abandonment BOOLEAN NOT NULL
+            )""")
+    except Exception as archive_error:
+        print('Optional match archive schema:', repr(archive_error))
+
 # Additive tournament schema; existing tables and game features are preserved.
 try:
     tournament.init_tournament_schema()
@@ -768,6 +784,28 @@ def calculate_elo_changes(player_a_rating, player_b_rating, winner, rounds=1, ac
     new_b=max(0,int(player_b_rating)+delta_b)
     return new_a,new_b,new_a-int(player_a_rating),new_b-int(player_b_rating)
 
+def match_archive_values(r, match_key, participants, winner):
+    """Snapshot the server's real score, before series state changes."""
+    first, second = [p['pid'] for p in participants]
+    mode = ('championship' if r.get('championship_match_id') else
+            'tournament' if r.get('tournament_match_id') else
+            'friendly' if r.get('friendly_series', True) else 'single')
+    game_type = 'mopyon' if r.get('game_type') == 'mopyon' or match_key.startswith('mopyon3x3:') else 'gomoku'
+    score1 = int(r.get('black_score', int(winner == 1)))
+    score2 = int(r.get('red_score', int(winner == 2)))
+    round_no = int(r.get('game_number', 1))
+    limit = int(r.get('series_limit', 10)) if mode == 'friendly' else None
+    abandoned = bool(r.get('abandonment'))
+    complete = bool(mode == 'friendly' and (r.get('series_complete') or round_no >= limit or abandoned))
+    series_winner = None
+    if complete:
+        n = winner if abandoned else (1 if score1 > score2 else 2 if score2 > score1 else 0)
+        series_winner = first if n == 1 else second if n == 2 else None
+    series_key = r.setdefault('admin_series_key', uuid.uuid4().hex)
+    return (match_key, first, second, game_type, mode, score1, score2,
+            series_key, round_no, limit, complete, series_winner, abandoned)
+
+
 async def record_result(r):
     if r.get('stats_recorded') or not r.get('game_over'): return
     # Each completed rated round counts immediately; the series score is presentation only.
@@ -819,6 +857,18 @@ async def record_result(r):
                     else:
                         c.execute('UPDATE players SET points=%s, losses=losses+1,rating_last_played=CURRENT_DATE,rating_decay_through=CURRENT_DATE WHERE id=%s',(new_points,pid))
                     stats_cache.pop(str(pid),None)
+                # Savepoint: metadata failure cannot roll back rating results.
+                try:
+                    with database.transaction():
+                        c.execute('''INSERT INTO admin_match_round_details
+                            (match_key, player1_id, player2_id, game_type, mode,
+                             score1, score2, series_key, round_number, series_limit,
+                             series_complete, series_winner_id, abandonment)
+                            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                            ON CONFLICT (match_key) DO NOTHING''',
+                            match_archive_values(r, match_key, participants, winner))
+                except Exception as archive_error:
+                    print('Optional match archive write:', repr(archive_error))
     except Exception as e:
         print('Stats update error:',repr(e))
         r['stats_recorded']=False
@@ -859,57 +909,46 @@ async def send_match_history(ws):
 
 
 async def send_leaderboard(ws, period='all'):
-    period=str(period or 'all').lower()
-    if period not in ('all','week','month'): period='all'
     database=ensure_db_connection()
     if database is None:
-        return await send(ws,{'type':'leaderboard_result','success':False,'period':period,'message':'Klasman an pa disponib kounye a.','players':[]})
+        return await send(ws,{'type':'leaderboard_result','success':False,'message':'Klasman an pa disponib kounye a.','players':[]})
     refresh_idle_ratings(database)
+    period=str(period or 'all').lower()
+    if period not in ('all','week','month'): period='all'
     try:
-        with database.cursor() as c:
-            if period=='all':
-                c.execute('''SELECT id,username,GREATEST(0,COALESCE(points,0)) AS rank_points,
-       COALESCE(wins,0) AS period_wins, COALESCE(losses,0) AS period_losses,
-       COALESCE(draws,0) AS period_draws,
-       COALESCE(wins,0)+COALESCE(losses,0)+COALESCE(draws,0) AS period_matches,
-       COALESCE(points,0) AS global_points,
-       COALESCE(wins,0)+COALESCE(losses,0)+COALESCE(draws,0) AS global_matches
-FROM players
-WHERE COALESCE(wins,0)+COALESCE(losses,0)+COALESCE(draws,0)>=1
-ORDER BY rank_points DESC,period_wins DESC,period_matches DESC,LOWER(username) ASC,id ASC''')
-            elif period=='month':
-                # Calendar month; keep the same database-timezone basis as stored match timestamps.
-                c.execute('''SELECT p.id,p.username,GREATEST(0,COALESCE(SUM(h.points_earned),0)) AS rank_points,
-       COUNT(*) FILTER (WHERE h.result='win') AS period_wins,
-       COUNT(*) FILTER (WHERE h.result='loss') AS period_losses,
-       COUNT(*) FILTER (WHERE h.result='draw') AS period_draws,
-       COUNT(*) AS period_matches,
-       COALESCE(p.points,0) AS global_points,
-       COALESCE(p.wins,0)+COALESCE(p.losses,0)+COALESCE(p.draws,0) AS global_matches
-FROM players p JOIN player_match_results h ON h.player_id=p.id
-WHERE h.created_at >= date_trunc('month', CURRENT_TIMESTAMP)
-  AND h.created_at < date_trunc('month', CURRENT_TIMESTAMP)+INTERVAL '1 month'
-GROUP BY p.id,p.username,p.points,p.wins,p.losses,p.draws
-ORDER BY rank_points DESC,period_wins DESC,period_matches DESC,LOWER(p.username) ASC,p.id ASC''')
-            else:
-                c.execute('''SELECT p.id,p.username,GREATEST(0,COALESCE(SUM(h.points_earned),0)) AS rank_points,
-       COUNT(*) FILTER (WHERE h.result='win') AS period_wins,
-       COUNT(*) FILTER (WHERE h.result='loss') AS period_losses,
-       COUNT(*) FILTER (WHERE h.result='draw') AS period_draws,
-       COUNT(*) AS period_matches,
-       COALESCE(p.points,0) AS global_points,
-       COALESCE(p.wins,0)+COALESCE(p.losses,0)+COALESCE(p.draws,0) AS global_matches
-FROM players p JOIN player_match_results h ON h.player_id=p.id
-WHERE h.created_at >= CURRENT_TIMESTAMP-INTERVAL '7 days'
-  AND h.created_at <= CURRENT_TIMESTAMP
-GROUP BY p.id,p.username,p.points,p.wins,p.losses,p.draws
-ORDER BY rank_points DESC,period_wins DESC,period_matches DESC,LOWER(p.username) ASC,p.id ASC''')
-            rows=c.fetchall()
+        c=database.cursor()
+        if period=='all':
+            c.execute('''SELECT id,username,points,wins,losses,draws,(wins+losses+draws) AS matches_played,points,wins+losses+draws
+                         FROM players WHERE (COALESCE(wins,0)+COALESCE(losses,0)+COALESCE(draws,0)) >= 1
+                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(username) ASC''')
+        elif period=='month':
+            # Calendar month, not a rolling 30-day window.
+            c.execute('''SELECT p.id,p.username,GREATEST(0,COALESCE(SUM(h.points_earned),0)) AS points,
+                                COUNT(*) FILTER (WHERE h.result='win') AS wins,
+                                COUNT(*) FILTER (WHERE h.result='loss') AS losses,
+                                COUNT(*) FILTER (WHERE h.result='draw') AS draws,
+                                COUNT(h.player_id) AS matches_played,p.points,p.wins+p.losses+p.draws
+                         FROM players p JOIN player_match_results h ON h.player_id=p.id
+                         WHERE h.created_at >= date_trunc('month', CURRENT_TIMESTAMP)
+                           AND h.created_at < date_trunc('month', CURRENT_TIMESTAMP) + INTERVAL '1 month'
+                         GROUP BY p.id,p.username
+                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(p.username) ASC''')
+        else:
+            c.execute('''SELECT p.id,p.username,GREATEST(0,COALESCE(SUM(h.points_earned),0)) AS points,
+                                COUNT(*) FILTER (WHERE h.result='win') AS wins,
+                                COUNT(*) FILTER (WHERE h.result='loss') AS losses,
+                                COUNT(*) FILTER (WHERE h.result='draw') AS draws,
+                                COUNT(h.player_id) AS matches_played,p.points,p.wins+p.losses+p.draws
+                         FROM players p JOIN player_match_results h ON h.player_id=p.id
+                         WHERE h.created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'
+                         GROUP BY p.id,p.username
+                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(p.username) ASC''')
+        rows=c.fetchall(); c.close()
         players=[]
-        for position,row in enumerate(rows,1):
+        for row in rows:
             pid,name,points,wins,losses,draws,matches,global_points,global_matches=row
             p=rating_stats(points,wins,losses,draws)
-            p.update({'player_id':pid,'username':name,'position':position,'rank':rank_for_points(global_points),
+            p.update({'player_id':pid,'username':name,'rank':rank_for_points(global_points),
                       'global_points':int(global_points or 0),'level':activity_level(global_matches),
                       'provisional':global_matches<20})
             players.append(p)
@@ -919,7 +958,6 @@ ORDER BY rank_points DESC,period_wins DESC,period_matches DESC,LOWER(p.username)
     except Exception as ex:
         print('Leaderboard error:',repr(ex))
         await send(ws,{'type':'leaderboard_result','success':False,'period':period,'players':[],'message':'Pa kapab chaje klasman an kounye a.'})
-
 def winline(b,rr,cc,p,target=5):
     size=len(b)
     for dr,dc in ((0,1),(1,0),(1,1),(1,-1)):
@@ -1175,6 +1213,7 @@ async def rematch_resp(ws,c,accepted):
     r=rooms[c];n=find(r,ws);q=r['rematch_request']
     if n is None or q is None or n==q:return
     if accepted:
+        if r.get('friendly_series', True): r.pop('admin_series_key', None)
         r['starter']=2 if r['starter']==1 else 1;r['turn']=r['starter'];r['game_number']=1 if r.get('friendly_series',True) else r['game_number']+1;r['black_score']=0 if r.get('friendly_series',True) else r['black_score'];r['red_score']=0 if r.get('friendly_series',True) else r['red_score'];r['series_complete']=False;r['series_winner']=None;r['series_transition_pending']=False;r['board']=[[0]*r.get('board_size',BOARD_SIZE) for _ in range(r.get('board_size',BOARD_SIZE))];r['black_time']=r.get('duration',START_TIME);r['red_time']=r.get('duration',START_TIME);r['clock_started']=False;r['last_timer_update']=time.monotonic();r['move_history']=[];r['undo_request']=None;r['game_over']=False;r['winner']=0;r['draw']=False;r['abandonment']=False;r['last_move']=None;r['last_move_was_win']=False;r['winning_line']=None
     r['rematch_request']=None;r['undo_request']=None;r['stats_recorded']=False;r.pop('result_id',None);r.pop('rating_round_winner',None);r['chat']=[];r['reactions']=[];r['last_timer_update']=time.monotonic();await broadcast(r)
 async def room_reaction(ws,c,emoji):
@@ -1373,6 +1412,7 @@ async def reset(ws,c):
     r=rooms[c];n=find(r,ws)
     if n is None or not r['game_over']:return
     if r.get('friendly_series',True) and not r.get('series_complete',False): return
+    if r.get('friendly_series', True): r.pop('admin_series_key', None)
     r['starter']=2 if r['starter']==1 else 1;r['turn']=r['starter'];r['game_number']=1 if r.get('friendly_series',True) else r['game_number']+1;r['black_score']=0 if r.get('friendly_series',True) else r['black_score'];r['red_score']=0 if r.get('friendly_series',True) else r['red_score'];r['series_complete']=False;r['series_winner']=None;r['series_transition_pending']=False;r['board']=[[0]*r.get('board_size',BOARD_SIZE) for _ in range(r.get('board_size',BOARD_SIZE))];r['black_time']=r.get('duration',START_TIME);r['red_time']=r.get('duration',START_TIME);r['clock_started']=False;r['last_timer_update']=time.monotonic();r['move_history']=[];r['undo_request']=None;r['game_over']=False;r['winner']=0;r['draw']=False;r['abandonment']=False;r['last_move']=None;r['last_move_was_win']=False;r['winning_line']=None;r['rematch_request']=None;r['undo_request']=None;r['stats_recorded']=False;r.pop('result_id',None);r.pop('rating_round_winner',None);r['chat']=[];r['reactions']=[];await broadcast(r)
 async def abandon_if_disconnected(room_code, player_number, marker):
     """Only forfeit after a reconnect grace period, not on a brief network drop."""
