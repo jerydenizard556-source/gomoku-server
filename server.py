@@ -859,46 +859,57 @@ async def send_match_history(ws):
 
 
 async def send_leaderboard(ws, period='all'):
-    database=ensure_db_connection()
-    if database is None:
-        return await send(ws,{'type':'leaderboard_result','success':False,'message':'Klasman an pa disponib kounye a.','players':[]})
-    refresh_idle_ratings(database)
     period=str(period or 'all').lower()
     if period not in ('all','week','month'): period='all'
+    database=ensure_db_connection()
+    if database is None:
+        return await send(ws,{'type':'leaderboard_result','success':False,'period':period,'message':'Klasman an pa disponib kounye a.','players':[]})
+    refresh_idle_ratings(database)
     try:
-        c=database.cursor()
-        if period=='all':
-            c.execute('''SELECT id,username,points,wins,losses,draws,(wins+losses+draws) AS matches_played,points,wins+losses+draws
-                         FROM players WHERE (COALESCE(wins,0)+COALESCE(losses,0)+COALESCE(draws,0)) >= 1
-                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(username) ASC''')
-        elif period=='month':
-            # Calendar month, not a rolling 30-day window.
-            c.execute('''SELECT p.id,p.username,GREATEST(0,COALESCE(SUM(h.points_earned),0)) AS points,
-                                COUNT(*) FILTER (WHERE h.result='win') AS wins,
-                                COUNT(*) FILTER (WHERE h.result='loss') AS losses,
-                                COUNT(*) FILTER (WHERE h.result='draw') AS draws,
-                                COUNT(h.player_id) AS matches_played,p.points,p.wins+p.losses+p.draws
-                         FROM players p JOIN player_match_results h ON h.player_id=p.id
-                         WHERE h.created_at >= date_trunc('month', CURRENT_TIMESTAMP)
-                           AND h.created_at < date_trunc('month', CURRENT_TIMESTAMP) + INTERVAL '1 month'
-                         GROUP BY p.id,p.username
-                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(p.username) ASC''')
-        else:
-            c.execute('''SELECT p.id,p.username,GREATEST(0,COALESCE(SUM(h.points_earned),0)) AS points,
-                                COUNT(*) FILTER (WHERE h.result='win') AS wins,
-                                COUNT(*) FILTER (WHERE h.result='loss') AS losses,
-                                COUNT(*) FILTER (WHERE h.result='draw') AS draws,
-                                COUNT(h.player_id) AS matches_played,p.points,p.wins+p.losses+p.draws
-                         FROM players p JOIN player_match_results h ON h.player_id=p.id
-                         WHERE h.created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'
-                         GROUP BY p.id,p.username
-                         ORDER BY points DESC,wins DESC,matches_played DESC,LOWER(p.username) ASC''')
-        rows=c.fetchall(); c.close()
+        with database.cursor() as c:
+            if period=='all':
+                c.execute('''SELECT id,username,GREATEST(0,COALESCE(points,0)) AS rank_points,
+       COALESCE(wins,0) AS period_wins, COALESCE(losses,0) AS period_losses,
+       COALESCE(draws,0) AS period_draws,
+       COALESCE(wins,0)+COALESCE(losses,0)+COALESCE(draws,0) AS period_matches,
+       COALESCE(points,0) AS global_points,
+       COALESCE(wins,0)+COALESCE(losses,0)+COALESCE(draws,0) AS global_matches
+FROM players
+WHERE COALESCE(wins,0)+COALESCE(losses,0)+COALESCE(draws,0)>=1
+ORDER BY rank_points DESC,period_wins DESC,period_matches DESC,LOWER(username) ASC,id ASC''')
+            elif period=='month':
+                # Calendar month; keep the same database-timezone basis as stored match timestamps.
+                c.execute('''SELECT p.id,p.username,GREATEST(0,COALESCE(SUM(h.points_earned),0)) AS rank_points,
+       COUNT(*) FILTER (WHERE h.result='win') AS period_wins,
+       COUNT(*) FILTER (WHERE h.result='loss') AS period_losses,
+       COUNT(*) FILTER (WHERE h.result='draw') AS period_draws,
+       COUNT(*) AS period_matches,
+       COALESCE(p.points,0) AS global_points,
+       COALESCE(p.wins,0)+COALESCE(p.losses,0)+COALESCE(p.draws,0) AS global_matches
+FROM players p JOIN player_match_results h ON h.player_id=p.id
+WHERE h.created_at >= date_trunc('month', CURRENT_TIMESTAMP)
+  AND h.created_at < date_trunc('month', CURRENT_TIMESTAMP)+INTERVAL '1 month'
+GROUP BY p.id,p.username,p.points,p.wins,p.losses,p.draws
+ORDER BY rank_points DESC,period_wins DESC,period_matches DESC,LOWER(p.username) ASC,p.id ASC''')
+            else:
+                c.execute('''SELECT p.id,p.username,GREATEST(0,COALESCE(SUM(h.points_earned),0)) AS rank_points,
+       COUNT(*) FILTER (WHERE h.result='win') AS period_wins,
+       COUNT(*) FILTER (WHERE h.result='loss') AS period_losses,
+       COUNT(*) FILTER (WHERE h.result='draw') AS period_draws,
+       COUNT(*) AS period_matches,
+       COALESCE(p.points,0) AS global_points,
+       COALESCE(p.wins,0)+COALESCE(p.losses,0)+COALESCE(p.draws,0) AS global_matches
+FROM players p JOIN player_match_results h ON h.player_id=p.id
+WHERE h.created_at >= CURRENT_TIMESTAMP-INTERVAL '7 days'
+  AND h.created_at <= CURRENT_TIMESTAMP
+GROUP BY p.id,p.username,p.points,p.wins,p.losses,p.draws
+ORDER BY rank_points DESC,period_wins DESC,period_matches DESC,LOWER(p.username) ASC,p.id ASC''')
+            rows=c.fetchall()
         players=[]
-        for row in rows:
+        for position,row in enumerate(rows,1):
             pid,name,points,wins,losses,draws,matches,global_points,global_matches=row
             p=rating_stats(points,wins,losses,draws)
-            p.update({'player_id':pid,'username':name,'rank':rank_for_points(global_points),
+            p.update({'player_id':pid,'username':name,'position':position,'rank':rank_for_points(global_points),
                       'global_points':int(global_points or 0),'level':activity_level(global_matches),
                       'provisional':global_matches<20})
             players.append(p)
@@ -908,6 +919,7 @@ async def send_leaderboard(ws, period='all'):
     except Exception as ex:
         print('Leaderboard error:',repr(ex))
         await send(ws,{'type':'leaderboard_result','success':False,'period':period,'players':[],'message':'Pa kapab chaje klasman an kounye a.'})
+
 def winline(b,rr,cc,p,target=5):
     size=len(b)
     for dr,dc in ((0,1),(1,0),(1,1),(1,-1)):
